@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 	"unicode"
@@ -358,13 +360,6 @@ func fillBufferSingleBitAllocated(pixelData []int, d *dicomio.Reader, chunkBuf [
 	if totalBytes == 0 {
 		return nil
 	}
-	if len(chunkBuf) == 0 {
-		bufSize := totalBytes
-		if bufSize > nativePixelChunkSize {
-			bufSize = nativePixelChunkSize
-		}
-		chunkBuf = make([]byte, bufSize)
-	}
 
 	// Read in the 8 bits from each byte.
 	// Always treat the data as LittleEndian encoded.
@@ -375,12 +370,12 @@ func fillBufferSingleBitAllocated(pixelData []int, d *dicomio.Reader, chunkBuf [
 	// should be used to determine the read order here.
 	dst := 0
 	for remaining := totalBytes; remaining > 0; {
-		n := remaining
-		if n > len(chunkBuf) {
-			n = len(chunkBuf)
-		}
+		n := min(remaining, len(chunkBuf))
 		buf := chunkBuf[:n]
 		if _, err := io.ReadFull(d, buf); err != nil {
+			if dst > 0 && errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
 			return err
 		}
 		for _, cb := range buf {
@@ -466,23 +461,43 @@ func (r *reader) readNativeFrames(parsedData *Dataset, fc chan<- *frame.Frame, v
 
 	numRows := MustGetInts(rows.Value)[0]
 	numCols := MustGetInts(cols.Value)[0]
-	pixelsPerFrame := numRows * numCols
-	samplesPerFrame := pixelsPerFrame * samplesPerPixel
+	if numRows < 0 || numCols < 0 || samplesPerPixel < 0 || nFrames < 0 || bitsAllocated < 0 {
+		return nil, 0, fmt.Errorf("readNativeFrames: invalid negative pixel dimensions (rows=%d, cols=%d, samplesPerPixel=%d, nFrames=%d, bitsAllocated=%d)", numRows, numCols, samplesPerPixel, nFrames, bitsAllocated)
+	}
+	hi, pixelsPerFrameU := bits.Mul64(uint64(numRows), uint64(numCols))
+	if hi != 0 || pixelsPerFrameU > math.MaxInt {
+		return nil, 0, fmt.Errorf("readNativeFrames: pixel dimensions overflow (rows=%d, cols=%d)", numRows, numCols)
+	}
+	pixelsPerFrame := int(pixelsPerFrameU)
+	hi, samplesPerFrameU := bits.Mul64(pixelsPerFrameU, uint64(samplesPerPixel))
+	if hi != 0 || samplesPerFrameU > math.MaxInt {
+		return nil, 0, fmt.Errorf("readNativeFrames: pixel dimensions overflow (rows=%d, cols=%d, samplesPerPixel=%d)", numRows, numCols, samplesPerPixel)
+	}
+	samplesPerFrame := int(samplesPerFrameU)
 
 	debug.Logf("readNativeFrames:\nRows: %d\nCols:%d\nFrames::%d\nBitsAlloc:%d\nSamplesPerPixel:%d", numRows, numCols, nFrames, bitsAllocated, samplesPerPixel)
 
-	bytesAllocated := bitsAllocated / 8
-	bytesToRead = bytesAllocated * samplesPerFrame * nFrames
+	var bytesPerFrameU uint64
 	if bitsAllocated == 1 {
-		bytesToRead = samplesPerFrame / 8 * nFrames
+		bytesPerFrameU = samplesPerFrameU / 8
+	} else {
+		hi, bytesPerFrameU = bits.Mul64(uint64(bitsAllocated/8), samplesPerFrameU)
+		if hi != 0 {
+			return nil, 0, fmt.Errorf("readNativeFrames: byte length overflow (samplesPerFrame=%d, bitsAllocated=%d)", samplesPerFrame, bitsAllocated)
+		}
 	}
+	hi, bytesToReadU := bits.Mul64(bytesPerFrameU, uint64(nFrames))
+	if hi != 0 || bytesToReadU > math.MaxInt {
+		return nil, 0, fmt.Errorf("readNativeFrames: byte length overflow (bytesPerFrame=%d, nFrames=%d)", bytesPerFrameU, nFrames)
+	}
+	bytesToRead = int(bytesToReadU)
 
 	skipFinalPaddingByte := false
-	if uint32(bytesToRead) != vl {
+	if bytesToReadU != uint64(vl) {
 		switch {
-		case uint32(bytesToRead) == vl-1 && vl%2 == 0:
+		case vl > 0 && bytesToReadU == uint64(vl-1) && vl%2 == 0:
 			skipFinalPaddingByte = true
-		case uint32(bytesToRead) == vl-1 && vl%2 != 0:
+		case vl > 0 && bytesToReadU == uint64(vl-1) && vl%2 != 0:
 			return nil, 0, fmt.Errorf("error when reading Native PixelData, got vl=%d, expected even VL: %w", vl, ErrorExpectedEvenLength)
 		default:
 			// calculated bytesToRead and actual VL mismatch
@@ -503,22 +518,21 @@ func (r *reader) readNativeFrames(parsedData *Dataset, fc chan<- *frame.Frame, v
 	if nFrames > 0 {
 		switch bitsAllocated {
 		case 1:
-			if samplesPerFrame%8 == 0 {
-				if frameBytes := samplesPerFrame / 8; frameBytes > 0 {
-					chunkBuf = make([]byte, min(frameBytes, nativePixelChunkSize))
-				}
+			if samplesPerFrame%8 != 0 {
+				return nil, bytesToRead, errors.New("when bitsAllocated is 1, we can't read a number of samples that is not a multiple of 8")
+			}
+			if frameBytes := samplesPerFrame / 8; frameBytes > 0 {
+				chunkBuf = make([]byte, min(frameBytes, nativePixelChunkSize))
 			}
 		case 8:
 			// 8-bit frames read directly into nativeFrame.RawData.
 		case 16:
-			if frameBytes := samplesPerFrame * 2; frameBytes > 0 {
-				bufSize := min(frameBytes, nativePixelChunkSize) &^ 1
-				chunkBuf = make([]byte, bufSize)
+			if samplesPerFrame > 0 {
+				chunkBuf = make([]byte, min(samplesPerFrame, nativePixelChunkSize/2)*2)
 			}
 		case 32:
-			if frameBytes := samplesPerFrame * 4; frameBytes > 0 {
-				bufSize := min(frameBytes, nativePixelChunkSize) &^ 3
-				chunkBuf = make([]byte, bufSize)
+			if samplesPerFrame > 0 {
+				chunkBuf = make([]byte, min(samplesPerFrame, nativePixelChunkSize/4)*4)
 			}
 		default:
 			return nil, bytesToRead, fmt.Errorf("unsupported bitsAllocated, got: %v, %w", bitsAllocated, ErrorUnsupportedBitsAllocated)
@@ -537,12 +551,11 @@ func (r *reader) readNativeFrames(parsedData *Dataset, fc chan<- *frame.Frame, v
 		switch bitsAllocated {
 		case 1:
 			nativeFrame := frame.NewNativeFrame[int](bitsAllocated, numRows, numCols, pixelsPerFrame, samplesPerPixel)
-			if err = fillBufferSingleBitAllocated(nativeFrame.RawData, r.rawReader, chunkBuf); err != nil {
-				return nil, bytesToRead, err
-			}
-			currentFrame = frame.Frame{
-				Encapsulated: false,
-				NativeData:   nativeFrame,
+			if err = fillBufferSingleBitAllocated(nativeFrame.RawData, r.rawReader, chunkBuf); err == nil {
+				currentFrame = frame.Frame{
+					Encapsulated: false,
+					NativeData:   nativeFrame,
+				}
 			}
 		case 8:
 			currentFrame, err = readNativeFrameUint8(numRows, numCols, pixelsPerFrame, samplesPerPixel, r.rawReader)
@@ -552,6 +565,9 @@ func (r *reader) readNativeFrames(parsedData *Dataset, fc chan<- *frame.Frame, v
 			currentFrame, err = readNativeFrameUint32(numRows, numCols, pixelsPerFrame, samplesPerPixel, r.rawReader, bo, chunkBuf)
 		}
 		if err != nil {
+			if frameIdx > 0 && samplesPerFrame > 0 && errors.Is(err, io.EOF) {
+				return nil, bytesToRead, fmt.Errorf("readNativeFrames: truncated before frame %d/%d: %w", frameIdx+1, nFrames, io.ErrUnexpectedEOF)
+			}
 			return nil, bytesToRead, err
 		}
 		image.Frames[frameIdx] = &currentFrame
@@ -590,35 +606,27 @@ func readNativeFrameUint16(rows, cols, pixelsPerFrame, samplesPerPixel int, rawR
 		return frame.Frame{Encapsulated: false, NativeData: nativeFrame}, nil
 	}
 
-	if len(chunkBuf) < 2 {
-		bufSize := min(totalSamples*2, nativePixelChunkSize) &^ 1
-		chunkBuf = make([]byte, bufSize)
-	}
 	maxChunkSamples := len(chunkBuf) / 2
-
 	for offset := 0; offset < totalSamples; {
 		chunkSamples := min(totalSamples-offset, maxChunkSamples)
 		buf := chunkBuf[:chunkSamples*2]
 		if _, err := io.ReadFull(rawReader, buf); err != nil {
+			if offset > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
 			return frame.Frame{}, fmt.Errorf("could not read uint16 from input: %w", err)
 		}
 		out := dst[offset : offset+chunkSamples]
 		buf = buf[:len(out)*2]
-		switch bo {
-		case binary.LittleEndian:
-			for i := range out {
-				j := i * 2
-				out[i] = binary.LittleEndian.Uint16(buf[j : j+2])
-			}
-		case binary.BigEndian:
+		if bo == binary.BigEndian {
 			for i := range out {
 				j := i * 2
 				out[i] = binary.BigEndian.Uint16(buf[j : j+2])
 			}
-		default:
+		} else {
 			for i := range out {
 				j := i * 2
-				out[i] = bo.Uint16(buf[j : j+2])
+				out[i] = binary.LittleEndian.Uint16(buf[j : j+2])
 			}
 		}
 		offset += chunkSamples
@@ -639,35 +647,27 @@ func readNativeFrameUint32(rows, cols, pixelsPerFrame, samplesPerPixel int, rawR
 		return frame.Frame{Encapsulated: false, NativeData: nativeFrame}, nil
 	}
 
-	if len(chunkBuf) < 4 {
-		bufSize := min(totalSamples*4, nativePixelChunkSize) &^ 3
-		chunkBuf = make([]byte, bufSize)
-	}
 	maxChunkSamples := len(chunkBuf) / 4
-
 	for offset := 0; offset < totalSamples; {
 		chunkSamples := min(totalSamples-offset, maxChunkSamples)
 		buf := chunkBuf[:chunkSamples*4]
 		if _, err := io.ReadFull(rawReader, buf); err != nil {
+			if offset > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
 			return frame.Frame{}, fmt.Errorf("could not read uint32 from input: %w", err)
 		}
 		out := dst[offset : offset+chunkSamples]
 		buf = buf[:len(out)*4]
-		switch bo {
-		case binary.LittleEndian:
-			for i := range out {
-				j := i * 4
-				out[i] = binary.LittleEndian.Uint32(buf[j : j+4])
-			}
-		case binary.BigEndian:
+		if bo == binary.BigEndian {
 			for i := range out {
 				j := i * 4
 				out[i] = binary.BigEndian.Uint32(buf[j : j+4])
 			}
-		default:
+		} else {
 			for i := range out {
 				j := i * 4
-				out[i] = bo.Uint32(buf[j : j+4])
+				out[i] = binary.LittleEndian.Uint32(buf[j : j+4])
 			}
 		}
 		offset += chunkSamples
@@ -786,6 +786,12 @@ func (r *reader) readBytes(t tag.Tag, vr string, vl uint32) (Value, error) {
 		// OW -> stream of 16 bit words
 		if vl%2 != 0 {
 			return nil, fmt.Errorf("error reading bytes element (%v) value: %w", t, ErrorOWRequiresEvenVL)
+		}
+		if left := r.rawReader.BytesLeftUntilLimit(); int64(vl) > left {
+			if left <= 0 {
+				return nil, fmt.Errorf("error reading bytes element (%v) value: %w", t, io.EOF)
+			}
+			return nil, fmt.Errorf("error reading bytes element (%v) value: %w", t, io.ErrUnexpectedEOF)
 		}
 
 		data := make([]byte, vl)

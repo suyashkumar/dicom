@@ -1087,3 +1087,530 @@ func buildTagData(t *testing.T, tg tag.Tag) []byte {
 
 	return data.Bytes()
 }
+
+func TestReadOWBytes_ByteOrderAndErrors(t *testing.T) {
+	largeLen := 64*1024 + 4
+	largeInput := make([]byte, largeLen)
+	largeWantBE := make([]byte, largeLen)
+	for i := 0; i < largeLen; i += 2 {
+		largeInput[i] = byte((i / 2) & 0xff)
+		largeInput[i+1] = byte(((i / 2) >> 8) & 0xff)
+		largeWantBE[i] = largeInput[i+1]
+		largeWantBE[i+1] = largeInput[i]
+	}
+
+	cases := []struct {
+		name        string
+		byteOrder   binary.ByteOrder
+		input       []byte
+		vl          uint32
+		want        Value
+		expectedErr error
+	}{
+		{
+			name:      "OW LittleEndian",
+			byteOrder: binary.LittleEndian,
+			input:     []byte{0x01, 0x02, 0x03, 0x04, 0xaa, 0xbb},
+			vl:        6,
+			want:      &bytesValue{value: []byte{0x01, 0x02, 0x03, 0x04, 0xaa, 0xbb}},
+		},
+		{
+			name:      "OW BigEndian swaps adjacent bytes to LittleEndian",
+			byteOrder: binary.BigEndian,
+			input:     []byte{0x01, 0x02, 0x03, 0x04, 0xaa, 0xbb},
+			vl:        6,
+			want:      &bytesValue{value: []byte{0x02, 0x01, 0x04, 0x03, 0xbb, 0xaa}},
+		},
+		{
+			name:      "OW LittleEndian empty",
+			byteOrder: binary.LittleEndian,
+			input:     []byte{},
+			vl:        0,
+			want:      &bytesValue{value: []byte{}},
+		},
+		{
+			name:      "OW BigEndian empty",
+			byteOrder: binary.BigEndian,
+			input:     []byte{},
+			vl:        0,
+			want:      &bytesValue{value: []byte{}},
+		},
+		{
+			name:      "OW LittleEndian large",
+			byteOrder: binary.LittleEndian,
+			input:     largeInput,
+			vl:        uint32(len(largeInput)),
+			want:      &bytesValue{value: largeInput},
+		},
+		{
+			name:      "OW BigEndian large",
+			byteOrder: binary.BigEndian,
+			input:     largeInput,
+			vl:        uint32(len(largeInput)),
+			want:      &bytesValue{value: largeWantBE},
+		},
+		{
+			name:        "OW BigEndian odd VL error",
+			byteOrder:   binary.BigEndian,
+			input:       []byte{0x01, 0x02, 0x03},
+			vl:          3,
+			expectedErr: ErrorOWRequiresEvenVL,
+		},
+		{
+			name:        "OW truncated at EOF (0 bytes available)",
+			byteOrder:   binary.LittleEndian,
+			input:       []byte{},
+			vl:          4,
+			expectedErr: io.EOF,
+		},
+		{
+			name:        "OW truncated mid-stream LittleEndian",
+			byteOrder:   binary.LittleEndian,
+			input:       []byte{0x01, 0x02, 0x03},
+			vl:          6,
+			expectedErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:        "OW truncated mid-stream BigEndian",
+			byteOrder:   binary.BigEndian,
+			input:       []byte{0x01, 0x02},
+			vl:          4,
+			expectedErr: io.ErrUnexpectedEOF,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := bytes.NewReader(tc.input)
+			r := &reader{
+				rawReader: dicomio.NewReader(bufio.NewReader(buf), tc.byteOrder, int64(len(tc.input))),
+			}
+			got, err := r.readBytes(tag.OverlayData, vrraw.OtherWord, tc.vl)
+			if !errors.Is(err, tc.expectedErr) {
+				t.Fatalf("readBytes() unexpected error: got %v, want %v", err, tc.expectedErr)
+			}
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(bytesValue{})); diff != "" {
+				t.Errorf("readBytes() unexpected diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestReadNativeFrames_EndiannessChunkingAndStreaming(t *testing.T) {
+	makeDataset := func(rows, cols, nFrames, bitsAllocated, spp int) *Dataset {
+		return &Dataset{Elements: []*Element{
+			mustNewElement(tag.Rows, []int{rows}),
+			mustNewElement(tag.Columns, []int{cols}),
+			mustNewElement(tag.NumberOfFrames, []string{strconv.Itoa(nFrames)}),
+			mustNewElement(tag.BitsAllocated, []int{bitsAllocated}),
+			mustNewElement(tag.SamplesPerPixel, []int{spp}),
+		}}
+	}
+
+	byteOrders := []struct {
+		name string
+		bo   binary.ByteOrder
+	}{
+		{name: "LittleEndian", bo: binary.LittleEndian},
+		{name: "BigEndian", bo: binary.BigEndian},
+	}
+
+	// 8-bit: small (< chunk) and large (> chunk), multi-frame, multi-sample.
+	for _, boCase := range byteOrders {
+		for _, sz := range []struct {
+			name                string
+			rows, cols, nf, spp int
+		}{
+			{name: "small_multi_frame_multi_spp", rows: 5, cols: 7, nf: 3, spp: 3},
+			{name: "large_gt_chunk", rows: 257, cols: 257, nf: 2, spp: 1},
+		} {
+			t.Run("uint8_"+boCase.name+"_"+sz.name, func(t *testing.T) {
+				samplesPerFrame := sz.rows * sz.cols * sz.spp
+				totalSamples := samplesPerFrame * sz.nf
+				raw := make([]byte, totalSamples)
+				for i := range raw {
+					raw[i] = byte((i*31 + 7) & 0xff)
+				}
+				vl := uint32(len(raw))
+				if len(raw)%2 == 1 {
+					raw = append(raw, 0) // DICOM even-length padding byte
+					vl++
+				}
+
+				ds := makeDataset(sz.rows, sz.cols, sz.nf, 8, sz.spp)
+				r := &reader{
+					rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(raw)), boCase.bo, int64(len(raw))),
+				}
+				fc := make(chan *frame.Frame, sz.nf)
+				got, bytesRead, err := r.readNativeFrames(ds, fc, vl)
+				close(fc)
+				if err != nil {
+					t.Fatalf("readNativeFrames() error: %v", err)
+				}
+				if bytesRead != int(vl) {
+					t.Fatalf("bytesRead = %d, want %d", bytesRead, vl)
+				}
+				if len(got.Frames) != sz.nf {
+					t.Fatalf("len(Frames) = %d, want %d", len(got.Frames), sz.nf)
+				}
+				streamed := make([]*frame.Frame, 0, sz.nf)
+				for f := range fc {
+					streamed = append(streamed, f)
+				}
+				if len(streamed) != sz.nf {
+					t.Fatalf("streamed %d frames, want %d", len(streamed), sz.nf)
+				}
+				for fIdx := 0; fIdx < sz.nf; fIdx++ {
+					if streamed[fIdx] != got.Frames[fIdx] {
+						t.Fatalf("frame %d streamed pointer mismatch", fIdx)
+					}
+					nf := got.Frames[fIdx].NativeData.(*frame.NativeFrame[uint8])
+					wantSlice := raw[fIdx*samplesPerFrame : (fIdx+1)*samplesPerFrame]
+					if !bytes.Equal(nf.RawData, wantSlice) {
+						t.Fatalf("frame %d data mismatch", fIdx)
+					}
+				}
+			})
+		}
+	}
+
+	// 16-bit: small (< chunk) and large (> chunk, non-multiple of chunk size), multi-frame, multi-sample, LE & BE.
+	for _, boCase := range byteOrders {
+		for _, sz := range []struct {
+			name                string
+			rows, cols, nf, spp int
+		}{
+			{name: "small_multi_frame_multi_spp", rows: 4, cols: 6, nf: 3, spp: 3},
+			{name: "large_gt_chunk_non_multiple", rows: 193, cols: 179, nf: 2, spp: 1},
+		} {
+			t.Run("uint16_"+boCase.name+"_"+sz.name, func(t *testing.T) {
+				samplesPerFrame := sz.rows * sz.cols * sz.spp
+				totalSamples := samplesPerFrame * sz.nf
+				wantVals := make([]uint16, totalSamples)
+				raw := make([]byte, totalSamples*2)
+				for i := range wantVals {
+					v := uint16((i*257 + 0x1234) & 0xffff)
+					wantVals[i] = v
+					boCase.bo.PutUint16(raw[i*2:], v)
+				}
+
+				ds := makeDataset(sz.rows, sz.cols, sz.nf, 16, sz.spp)
+				r := &reader{
+					rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(raw)), boCase.bo, int64(len(raw))),
+				}
+				fc := make(chan *frame.Frame, sz.nf)
+				got, bytesRead, err := r.readNativeFrames(ds, fc, uint32(len(raw)))
+				close(fc)
+				if err != nil {
+					t.Fatalf("readNativeFrames() error: %v", err)
+				}
+				if bytesRead != len(raw) {
+					t.Fatalf("bytesRead = %d, want %d", bytesRead, len(raw))
+				}
+				streamed := make([]*frame.Frame, 0, sz.nf)
+				for f := range fc {
+					streamed = append(streamed, f)
+				}
+				if len(streamed) != sz.nf {
+					t.Fatalf("streamed %d frames, want %d", len(streamed), sz.nf)
+				}
+				for fIdx := 0; fIdx < sz.nf; fIdx++ {
+					if streamed[fIdx] != got.Frames[fIdx] {
+						t.Fatalf("frame %d streamed pointer mismatch", fIdx)
+					}
+					nf := got.Frames[fIdx].NativeData.(*frame.NativeFrame[uint16])
+					wantSlice := wantVals[fIdx*samplesPerFrame : (fIdx+1)*samplesPerFrame]
+					if diff := cmp.Diff(wantSlice, nf.RawData); diff != "" {
+						t.Fatalf("frame %d data mismatch (-want +got):\n%s", fIdx, diff)
+					}
+				}
+			})
+		}
+	}
+
+	// 32-bit: small (< chunk) and large (> chunk, non-multiple of chunk size), multi-frame, multi-sample, LE & BE.
+	for _, boCase := range byteOrders {
+		for _, sz := range []struct {
+			name                string
+			rows, cols, nf, spp int
+		}{
+			{name: "small_multi_frame_multi_spp", rows: 3, cols: 5, nf: 3, spp: 2},
+			{name: "large_gt_chunk_non_multiple", rows: 131, cols: 137, nf: 2, spp: 1},
+		} {
+			t.Run("uint32_"+boCase.name+"_"+sz.name, func(t *testing.T) {
+				samplesPerFrame := sz.rows * sz.cols * sz.spp
+				totalSamples := samplesPerFrame * sz.nf
+				wantVals := make([]uint32, totalSamples)
+				raw := make([]byte, totalSamples*4)
+				for i := range wantVals {
+					v := uint32(i)*0x01020304 ^ 0xdeadbeef
+					wantVals[i] = v
+					boCase.bo.PutUint32(raw[i*4:], v)
+				}
+
+				ds := makeDataset(sz.rows, sz.cols, sz.nf, 32, sz.spp)
+				r := &reader{
+					rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(raw)), boCase.bo, int64(len(raw))),
+				}
+				fc := make(chan *frame.Frame, sz.nf)
+				got, bytesRead, err := r.readNativeFrames(ds, fc, uint32(len(raw)))
+				close(fc)
+				if err != nil {
+					t.Fatalf("readNativeFrames() error: %v", err)
+				}
+				if bytesRead != len(raw) {
+					t.Fatalf("bytesRead = %d, want %d", bytesRead, len(raw))
+				}
+				streamed := make([]*frame.Frame, 0, sz.nf)
+				for f := range fc {
+					streamed = append(streamed, f)
+				}
+				if len(streamed) != sz.nf {
+					t.Fatalf("streamed %d frames, want %d", len(streamed), sz.nf)
+				}
+				for fIdx := 0; fIdx < sz.nf; fIdx++ {
+					if streamed[fIdx] != got.Frames[fIdx] {
+						t.Fatalf("frame %d streamed pointer mismatch", fIdx)
+					}
+					nf := got.Frames[fIdx].NativeData.(*frame.NativeFrame[uint32])
+					wantSlice := wantVals[fIdx*samplesPerFrame : (fIdx+1)*samplesPerFrame]
+					if diff := cmp.Diff(wantSlice, nf.RawData); diff != "" {
+						t.Fatalf("frame %d data mismatch (-want +got):\n%s", fIdx, diff)
+					}
+				}
+			})
+		}
+	}
+
+	// Truncated / EOF error handling for 8, 16, and 32-bit frames.
+	for _, tc := range []struct {
+		name          string
+		rows, cols    int
+		bitsAllocated int
+		availBytes    int
+		wantErr       error
+	}{
+		{name: "uint8_eof", rows: 4, cols: 4, bitsAllocated: 8, availBytes: 0, wantErr: io.EOF},
+		{name: "uint8_unexpected_eof", rows: 4, cols: 4, bitsAllocated: 8, availBytes: 5, wantErr: io.ErrUnexpectedEOF},
+		{name: "uint16_eof", rows: 4, cols: 4, bitsAllocated: 16, availBytes: 0, wantErr: io.EOF},
+		{name: "uint16_unexpected_eof_first_chunk", rows: 4, cols: 4, bitsAllocated: 16, availBytes: 7, wantErr: io.ErrUnexpectedEOF},
+		{name: "uint16_unexpected_eof_second_chunk", rows: 200, cols: 200, bitsAllocated: 16, availBytes: 64*1024 + 10, wantErr: io.ErrUnexpectedEOF},
+		{name: "uint32_eof", rows: 4, cols: 4, bitsAllocated: 32, availBytes: 0, wantErr: io.EOF},
+		{name: "uint32_unexpected_eof_first_chunk", rows: 4, cols: 4, bitsAllocated: 32, availBytes: 9, wantErr: io.ErrUnexpectedEOF},
+		{name: "uint32_unexpected_eof_second_chunk", rows: 140, cols: 140, bitsAllocated: 32, availBytes: 64*1024 + 12, wantErr: io.ErrUnexpectedEOF},
+	} {
+		t.Run("truncated_"+tc.name, func(t *testing.T) {
+			ds := makeDataset(tc.rows, tc.cols, 1, tc.bitsAllocated, 1)
+			vl := uint32(tc.rows * tc.cols * (tc.bitsAllocated / 8))
+			raw := make([]byte, tc.availBytes)
+			r := &reader{
+				rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(raw)), binary.LittleEndian, int64(len(raw))),
+			}
+			_, _, err := r.readNativeFrames(ds, nil, vl)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("readNativeFrames() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestReadNativeFrames_OneBitAllocated_EdgeCases(t *testing.T) {
+	t.Run("multi_frame_and_multi_sample", func(t *testing.T) {
+		ds := Dataset{Elements: []*Element{
+			mustNewElement(tag.Rows, []int{2}),
+			mustNewElement(tag.Columns, []int{4}),
+			mustNewElement(tag.NumberOfFrames, []string{"2"}),
+			mustNewElement(tag.BitsAllocated, []int{1}),
+			mustNewElement(tag.SamplesPerPixel, []int{2}),
+		}}
+		// 2 frames * (2*4*2 = 16 samples/frame = 2 bytes/frame) = 4 bytes
+		data := []byte{0b10100101, 0b11110000, 0b00001111, 0b01011010}
+		r := &reader{
+			rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(data)), binary.LittleEndian, int64(len(data))),
+		}
+		fc := make(chan *frame.Frame, 2)
+		got, bytesRead, err := r.readNativeFrames(&ds, fc, uint32(len(data)))
+		close(fc)
+		if err != nil {
+			t.Fatalf("readNativeFrames() error: %v", err)
+		}
+		if bytesRead != len(data) {
+			t.Fatalf("bytesRead = %d, want %d", bytesRead, len(data))
+		}
+		wantF0 := []int{1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0}
+		wantF1 := []int{0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0}
+		if diff := cmp.Diff(wantF0, got.Frames[0].NativeData.(*frame.NativeFrame[int]).RawData); diff != "" {
+			t.Errorf("frame 0 diff (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(wantF1, got.Frames[1].NativeData.(*frame.NativeFrame[int]).RawData); diff != "" {
+			t.Errorf("frame 1 diff (-want +got):\n%s", diff)
+		}
+		if len(fc) != 2 {
+			t.Errorf("expected 2 streamed frames, got %d", len(fc))
+		}
+	})
+
+	t.Run("large_multi_chunk_frame", func(t *testing.T) {
+		// 512 * 1025 pixels = 524,800 bits = 65,600 bytes (> 64 KiB chunk buffer).
+		rows, cols := 512, 1025
+		packedLen := (rows * cols) / 8
+		packed := make([]byte, packedLen)
+		for i := range packed {
+			packed[i] = byte((i*37 + 13) & 0xff)
+		}
+		ds := Dataset{Elements: []*Element{
+			mustNewElement(tag.Rows, []int{rows}),
+			mustNewElement(tag.Columns, []int{cols}),
+			mustNewElement(tag.NumberOfFrames, []string{"1"}),
+			mustNewElement(tag.BitsAllocated, []int{1}),
+			mustNewElement(tag.SamplesPerPixel, []int{1}),
+		}}
+		r := &reader{
+			rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(packed)), binary.LittleEndian, int64(len(packed))),
+		}
+		got, bytesRead, err := r.readNativeFrames(&ds, nil, uint32(len(packed)))
+		if err != nil {
+			t.Fatalf("readNativeFrames() error: %v", err)
+		}
+		if bytesRead != packedLen {
+			t.Fatalf("bytesRead = %d, want %d", bytesRead, packedLen)
+		}
+		rawData := got.Frames[0].NativeData.(*frame.NativeFrame[int]).RawData
+		if len(rawData) != rows*cols {
+			t.Fatalf("len(RawData) = %d, want %d", len(rawData), rows*cols)
+		}
+		for byteIdx, cb := range packed {
+			for bit := 0; bit < 8; bit++ {
+				want := int((cb >> (7 - bit)) & 1)
+				if gotBit := rawData[byteIdx*8+bit]; gotBit != want {
+					t.Fatalf("bit mismatch at byte %d bit %d: got %d, want %d", byteIdx, bit, gotBit, want)
+				}
+			}
+		}
+	})
+
+	t.Run("non_multiple_of_8_pixel_count", func(t *testing.T) {
+		ds := Dataset{Elements: []*Element{
+			mustNewElement(tag.Rows, []int{3}),
+			mustNewElement(tag.Columns, []int{3}),
+			mustNewElement(tag.NumberOfFrames, []string{"1"}),
+			mustNewElement(tag.BitsAllocated, []int{1}),
+			mustNewElement(tag.SamplesPerPixel, []int{1}),
+		}}
+		data := []byte{0xff}
+		r := &reader{
+			rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(data)), binary.LittleEndian, int64(len(data))),
+		}
+		if _, _, err := r.readNativeFrames(&ds, nil, uint32(len(data))); err == nil {
+			t.Fatalf("expected error for non-multiple-of-8 1-bit pixel count, got nil")
+		}
+	})
+
+	t.Run("truncated_eof_and_unexpected_eof", func(t *testing.T) {
+		ds := Dataset{Elements: []*Element{
+			mustNewElement(tag.Rows, []int{4}),
+			mustNewElement(tag.Columns, []int{4}),
+			mustNewElement(tag.NumberOfFrames, []string{"1"}),
+			mustNewElement(tag.BitsAllocated, []int{1}),
+			mustNewElement(tag.SamplesPerPixel, []int{1}),
+		}}
+		// Expects 2 bytes.
+		rEmpty := &reader{
+			rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(nil)), binary.LittleEndian, 0),
+		}
+		if _, _, err := rEmpty.readNativeFrames(&ds, nil, 2); !errors.Is(err, io.EOF) {
+			t.Fatalf("empty input error = %v, want %v", err, io.EOF)
+		}
+
+		rPartial := &reader{
+			rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader([]byte{0xab})), binary.LittleEndian, 1),
+		}
+		if _, _, err := rPartial.readNativeFrames(&ds, nil, 2); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("partial input error = %v, want %v", err, io.ErrUnexpectedEOF)
+		}
+	})
+}
+
+func BenchmarkReadNativeFramesBitDepths(b *testing.B) {
+	cases := []struct {
+		name          string
+		rows, cols    int
+		numFrames     int
+		bitsAllocated int
+		bo            binary.ByteOrder
+	}{
+		{name: "1bit_512x512_1f", rows: 512, cols: 512, numFrames: 1, bitsAllocated: 1, bo: binary.LittleEndian},
+		{name: "8bit_512x512_1f", rows: 512, cols: 512, numFrames: 1, bitsAllocated: 8, bo: binary.LittleEndian},
+		{name: "16bit_LE_512x512_1f", rows: 512, cols: 512, numFrames: 1, bitsAllocated: 16, bo: binary.LittleEndian},
+		{name: "16bit_BE_512x512_1f", rows: 512, cols: 512, numFrames: 1, bitsAllocated: 16, bo: binary.BigEndian},
+		{name: "32bit_LE_512x512_1f", rows: 512, cols: 512, numFrames: 1, bitsAllocated: 32, bo: binary.LittleEndian},
+		{name: "32bit_BE_512x512_1f", rows: 512, cols: 512, numFrames: 1, bitsAllocated: 32, bo: binary.BigEndian},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ds := &Dataset{Elements: []*Element{
+				mustNewElement(tag.Rows, []int{tc.rows}),
+				mustNewElement(tag.Columns, []int{tc.cols}),
+				mustNewElement(tag.NumberOfFrames, []string{strconv.Itoa(tc.numFrames)}),
+				mustNewElement(tag.BitsAllocated, []int{tc.bitsAllocated}),
+				mustNewElement(tag.SamplesPerPixel, []int{1}),
+			}}
+			var totalBytes int
+			if tc.bitsAllocated == 1 {
+				totalBytes = tc.rows * tc.cols * tc.numFrames / 8
+			} else {
+				totalBytes = tc.rows * tc.cols * tc.numFrames * (tc.bitsAllocated / 8)
+			}
+			dataBytes := make([]byte, totalBytes)
+			for i := range dataBytes {
+				dataBytes[i] = byte(i)
+			}
+			bytesReader := bytes.NewReader(dataBytes)
+			bufioReader := bufio.NewReader(bytesReader)
+			b.SetBytes(int64(len(dataBytes)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				bytesReader.Reset(dataBytes)
+				bufioReader.Reset(bytesReader)
+				r := &reader{
+					rawReader: dicomio.NewReader(bufioReader, tc.bo, int64(len(dataBytes))),
+				}
+				if _, _, err := r.readNativeFrames(ds, nil, uint32(len(dataBytes))); err != nil {
+					b.Fatalf("readNativeFrames failed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkReadBytesOW(b *testing.B) {
+	const payloadSize = 64 * 1024
+	dataBytes := make([]byte, payloadSize)
+	for i := range dataBytes {
+		dataBytes[i] = byte(i)
+	}
+	for _, tc := range []struct {
+		name string
+		bo   binary.ByteOrder
+	}{
+		{name: "64KiB_LittleEndian", bo: binary.LittleEndian},
+		{name: "64KiB_BigEndian", bo: binary.BigEndian},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			bytesReader := bytes.NewReader(dataBytes)
+			bufioReader := bufio.NewReader(bytesReader)
+			b.SetBytes(int64(len(dataBytes)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				bytesReader.Reset(dataBytes)
+				bufioReader.Reset(bytesReader)
+				r := &reader{
+					rawReader: dicomio.NewReader(bufioReader, tc.bo, int64(len(dataBytes))),
+				}
+				if _, err := r.readBytes(tag.OverlayData, vrraw.OtherWord, uint32(len(dataBytes))); err != nil {
+					b.Fatalf("readBytes failed: %v", err)
+				}
+			}
+		})
+	}
+}

@@ -65,7 +65,7 @@ func TestReadTag(t *testing.T) {
 				t.Errorf("TestReadTag: unexpected err. got: %v, want: %v", err, tc.wantErr)
 			}
 
-			if gotTag != nil && !gotTag.Equals(tc.wantTag) {
+			if err == nil && !gotTag.Equals(tc.wantTag) {
 				t.Errorf("TestReadTag: unexpected output. got: %v, want: %v", gotTag, tc.wantTag)
 			}
 		})

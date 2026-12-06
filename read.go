@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unsafe"
 
 	"github.com/suyashkumar/dicom/pkg/debug"
 	"github.com/suyashkumar/dicom/pkg/vrraw"
@@ -46,21 +47,104 @@ type reader struct {
 	opts      parseOptSet
 }
 
-func (r *reader) readTag() (*tag.Tag, error) {
+func (r *reader) readTag() (tag.Tag, error) {
+	if r.rawReader.BytesLeftUntilLimit() >= 4 {
+		if b, err := r.rawReader.Peek(4); err == nil {
+			bo := r.rawReader.ByteOrder()
+			t := tag.Tag{Group: bo.Uint16(b[0:2]), Element: bo.Uint16(b[2:4])}
+			_ = r.rawReader.Skip(4)
+			return t, nil
+		}
+	}
 	group, gerr := r.rawReader.ReadUInt16()
 	element, eerr := r.rawReader.ReadUInt16()
 
 	if gerr == nil && eerr == nil {
-		return &tag.Tag{Group: group, Element: element}, nil
+		return tag.Tag{Group: group, Element: element}, nil
 	}
 
-	return nil, fmt.Errorf("error reading tag: %w", errors.Join(gerr, eerr))
+	return tag.Tag{}, fmt.Errorf("error reading tag: %w", errors.Join(gerr, eerr))
+}
+
+func decodeVR(b [2]byte) string {
+	switch uint16(b[0])<<8 | uint16(b[1]) {
+	case 'A'<<8 | 'E':
+		return vrraw.ApplicationEntity
+	case 'A'<<8 | 'S':
+		return vrraw.AgeString
+	case 'A'<<8 | 'T':
+		return vrraw.AttributeTag
+	case 'C'<<8 | 'S':
+		return vrraw.CodeString
+	case 'D'<<8 | 'A':
+		return vrraw.Date
+	case 'D'<<8 | 'S':
+		return vrraw.DecimalString
+	case 'D'<<8 | 'T':
+		return vrraw.DateTime
+	case 'F'<<8 | 'L':
+		return vrraw.FloatingPointSingle
+	case 'F'<<8 | 'D':
+		return vrraw.FloatingPointDouble
+	case 'I'<<8 | 'S':
+		return vrraw.IntegerString
+	case 'L'<<8 | 'O':
+		return vrraw.LongString
+	case 'L'<<8 | 'T':
+		return vrraw.LongText
+	case 'O'<<8 | 'B':
+		return vrraw.OtherByte
+	case 'O'<<8 | 'D':
+		return vrraw.OtherDouble
+	case 'O'<<8 | 'F':
+		return vrraw.OtherFloat
+	case 'O'<<8 | 'L':
+		return vrraw.OtherLong
+	case 'O'<<8 | 'V':
+		return vrraw.OtherVeryLong
+	case 'O'<<8 | 'W':
+		return vrraw.OtherWord
+	case 'P'<<8 | 'N':
+		return vrraw.PersonName
+	case 'S'<<8 | 'H':
+		return vrraw.ShortString
+	case 'S'<<8 | 'L':
+		return vrraw.SignedLong
+	case 'S'<<8 | 'Q':
+		return vrraw.Sequence
+	case 'S'<<8 | 'S':
+		return vrraw.SignedShort
+	case 'S'<<8 | 'T':
+		return vrraw.ShortText
+	case 'S'<<8 | 'V':
+		return vrraw.SignedVeryLong
+	case 'T'<<8 | 'M':
+		return vrraw.Time
+	case 'U'<<8 | 'C':
+		return vrraw.UnlimitedCharacters
+	case 'U'<<8 | 'I':
+		return vrraw.UniqueIdentifier
+	case 'U'<<8 | 'L':
+		return vrraw.UnsignedLong
+	case 'U'<<8 | 'N':
+		return vrraw.Unknown
+	case 'U'<<8 | 'R':
+		return vrraw.UniversalResourceIdentifier
+	case 'U'<<8 | 'S':
+		return vrraw.UnsignedShort
+	case 'U'<<8 | 'T':
+		return vrraw.UnlimitedText
+	case 'U'<<8 | 'V':
+		return vrraw.UnsignedVeryLong
+	default:
+		return string(b[:])
+	}
 }
 
 // TODO: Parsed VR should be an enum. Will require refactors of tag pkg.
 func (r *reader) readVR(isImplicit bool, t tag.Tag) (string, error) {
 	if isImplicit {
-		if entry, err := tag.Find(t); err == nil {
+		if entry, ok := tag.Lookup(t); ok {
 			switch entry.Tag {
 			case tag.PixelData, tag.OverlayData:
 				// OW takes priority in these cases. See notes at:
@@ -74,9 +158,12 @@ func (r *reader) readVR(isImplicit bool, t tag.Tag) (string, error) {
 		return tag.UnknownVR, nil
 	}
 
-	// Explicit Transfer Syntax, read 2 byte VR:
-	return r.rawReader.ReadString(2)
-
+	// Explicit Transfer Syntax, read 2 byte ASCII VR:
+	b, err := r.rawReader.Read2Bytes()
+	if err != nil {
+		return "", err
+	}
+	return decodeVR(b), nil
 }
 
 func (r *reader) readVL(isImplicit bool, t tag.Tag, vr string) (uint32, error) {
@@ -119,8 +206,7 @@ func (r *reader) readVL(isImplicit bool, t tag.Tag, vr string) (uint32, error) {
 	}
 }
 
-func (r *reader) readValue(t tag.Tag, vr string, vl uint32, isImplicit bool, d *Dataset, fc chan<- *frame.Frame) (Value, error) {
-	vrkind := tag.GetVRKind(t, vr)
+func (r *reader) readValue(t tag.Tag, vr string, vrkind tag.VRKind, vl uint32, isImplicit bool, d *Dataset, fc chan<- *frame.Frame) (Value, error) {
 	// TODO: if we keep consistent function signature, consider a static map of VR to func?
 	switch vrkind {
 	case tag.VRBytes:
@@ -633,10 +719,7 @@ func (r *reader) readSequence(t tag.Tag, vr string, vl uint32, d *Dataset) (Valu
 // readSequenceItem reads an item component of a sequence dicom element and returns an Element
 // with a SequenceItem value.
 func (r *reader) readSequenceItem(t tag.Tag, vr string, vl uint32, d *Dataset) (Value, error) {
-	var sequenceItem SequenceItemValue
-
 	// seqElements holds items read so far.
-	// TODO: deduplicate with sequenceItem above
 	seqElements := Dataset{}
 
 	if vl == tag.VLUndefinedLength {
@@ -649,7 +732,6 @@ func (r *reader) readSequenceItem(t tag.Tag, vr string, vl uint32, d *Dataset) (
 				break
 			}
 
-			sequenceItem.elements = append(sequenceItem.elements, subElem)
 			seqElements.Elements = append(seqElements.Elements, subElem)
 		}
 	} else {
@@ -664,13 +746,12 @@ func (r *reader) readSequenceItem(t tag.Tag, vr string, vl uint32, d *Dataset) (
 				return nil, fmt.Errorf("readSequenceItem: error reading subitem in a sequence item: %w", err)
 			}
 
-			sequenceItem.elements = append(sequenceItem.elements, subElem)
 			seqElements.Elements = append(seqElements.Elements, subElem)
 		}
 		r.rawReader.PopLimit()
 	}
 
-	return &sequenceItem, nil
+	return &SequenceItemValue{elements: seqElements.Elements}, nil
 }
 
 func (r *reader) readBytes(t tag.Tag, vr string, vl uint32) (Value, error) {
@@ -708,6 +789,25 @@ func (r *reader) readBytes(t tag.Tag, vr string, vl uint32) (Value, error) {
 	return nil, fmt.Errorf("error reading bytes element (%v): %w", t, ErrorUnsupportedVR)
 }
 
+func isOnlySpaces(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x80 {
+			if b != ' ' && (b < '\t' || b > '\r') {
+				return false
+			}
+			continue
+		}
+		for _, char := range s[i:] {
+			if !unicode.IsSpace(char) {
+				return false
+			}
+		}
+		return true
+	}
+	return true
+}
+
 func (r *reader) readString(t tag.Tag, vr string, vl uint32) (Value, error) {
 	if vl == tag.VLUndefinedLength {
 		return nil, ErrorExpectedDefinedLength
@@ -717,15 +817,14 @@ func (r *reader) readString(t tag.Tag, vr string, vl uint32) (Value, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error reading string element (%v) value: %w", t, err)
 	}
-	onlySpaces := true
-	for _, char := range str {
-		if !unicode.IsSpace(char) {
-			onlySpaces = false
-		}
-	}
-	if !onlySpaces {
+	if !isOnlySpaces(str) {
 		// String may have '\0' suffix if its length is odd.
 		str = strings.Trim(str, " \000")
+	}
+
+	// Fast path for single-value strings (VM=1).
+	if strings.IndexByte(str, '\\') < 0 {
+		return &stringsValue{value: []string{str}}, nil
 	}
 
 	// Split multiple strings
@@ -734,40 +833,82 @@ func (r *reader) readString(t tag.Tag, vr string, vl uint32) (Value, error) {
 }
 
 func (r *reader) readFloat(t tag.Tag, vr string, vl uint32) (Value, error) {
-	err := r.rawReader.PushLimit(int64(vl))
-	if err != nil {
-		return nil, err
+	if int64(vl) > r.rawReader.BytesLeftUntilLimit() {
+		return nil, r.rawReader.PushLimit(int64(vl))
 	}
-	retVal := &floatsValue{value: make([]float64, 0, vl/2)}
-	for !r.rawReader.IsLimitExhausted() {
-		switch vr {
-		case vrraw.FloatingPointSingle:
+	if vl == 0 {
+		return &floatsValue{value: []float64{}}, nil
+	}
+	switch vr {
+	case vrraw.FloatingPointSingle:
+		var fbuf [32]byte
+		if vl%4 == 0 {
+			count := int(vl / 4)
+			vals := make([]float64, count)
+			for i := 0; i < count; i++ {
+				val, err := r.rawReader.ReadFloat32()
+				if err != nil {
+					return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
+				}
+				// TODO(suyashkumar): revisit this hack to prevent some internal representation issues upconverting from
+				// float32 to float64. There is no loss of precision, but the value gets some additional significant digits
+				// when using golang casting. This approach prevents those artifacts, but is less efficient.
+				b := strconv.AppendFloat(fbuf[:0], float64(val), 'g', -1, 32)
+				pval, err := strconv.ParseFloat(unsafe.String(unsafe.SliceData(b), len(b)), 64)
+				if err != nil {
+					return nil, fmt.Errorf("error reading floating point element (%v) value during strconv.ParseFloat: %w", t, err)
+				}
+				vals[i] = pval
+			}
+			return &floatsValue{value: vals}, nil
+		}
+		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+			return nil, err
+		}
+		retVal := &floatsValue{value: make([]float64, 0, vl/4)}
+		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadFloat32()
 			if err != nil {
 				return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
 			}
-			// TODO(suyashkumar): revisit this hack to prevent some internal representation issues upconverting from
-			// float32 to float64. There is no loss of precision, but the value gets some additional significant digits
-			// when using golang casting. This approach prevents those artifacts, but is less efficient.
-			pval, err := strconv.ParseFloat(fmt.Sprint(val), 64)
+			b := strconv.AppendFloat(fbuf[:0], float64(val), 'g', -1, 32)
+			pval, err := strconv.ParseFloat(unsafe.String(unsafe.SliceData(b), len(b)), 64)
 			if err != nil {
 				return nil, fmt.Errorf("error reading floating point element (%v) value during strconv.ParseFloat: %w", t, err)
 			}
 			retVal.value = append(retVal.value, pval)
-			break
-		case vrraw.FloatingPointDouble:
+		}
+		r.rawReader.PopLimit()
+		return retVal, nil
+	case vrraw.FloatingPointDouble:
+		if vl%8 == 0 {
+			count := int(vl / 8)
+			vals := make([]float64, count)
+			for i := 0; i < count; i++ {
+				val, err := r.rawReader.ReadFloat64()
+				if err != nil {
+					return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
+				}
+				vals[i] = val
+			}
+			return &floatsValue{value: vals}, nil
+		}
+		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+			return nil, err
+		}
+		retVal := &floatsValue{value: make([]float64, 0, vl/8)}
+		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadFloat64()
 			if err != nil {
 				return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
 			}
 			retVal.value = append(retVal.value, val)
-			break
-		default:
-			return nil, fmt.Errorf("error reading floating point element(%v) value: unsupported VR: %w", t, errorUnableToParseFloat)
 		}
+		r.rawReader.PopLimit()
+		return retVal, nil
+	default:
+		return nil, fmt.Errorf("error reading floating point element(%v) value: unsupported VR: %w", t, errorUnableToParseFloat)
 	}
-	r.rawReader.PopLimit()
-	return retVal, nil
 }
 
 func (r *reader) readDate(t tag.Tag, vr string, vl uint32) (Value, error) {
@@ -783,47 +924,120 @@ func (r *reader) readDate(t tag.Tag, vr string, vl uint32) (Value, error) {
 
 func (r *reader) readInt(t tag.Tag, vr string, vl uint32) (Value, error) {
 	// TODO: add other integer types here
-	err := r.rawReader.PushLimit(int64(vl))
-	if err != nil {
-		return nil, err
+	if int64(vl) > r.rawReader.BytesLeftUntilLimit() {
+		return nil, r.rawReader.PushLimit(int64(vl))
 	}
-	retVal := &intsValue{value: make([]int, 0, vl/2)}
-	for !r.rawReader.IsLimitExhausted() {
-		switch vr {
-		case vrraw.UnsignedShort, vrraw.AttributeTag:
+	if vl == 0 {
+		return &intsValue{value: []int{}}, nil
+	}
+	switch vr {
+	case vrraw.UnsignedShort, vrraw.AttributeTag:
+		if vl%2 == 0 {
+			count := int(vl / 2)
+			vals := make([]int, count)
+			for i := 0; i < count; i++ {
+				val, err := r.rawReader.ReadUInt16()
+				if err != nil {
+					return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt16): %w", t, err)
+				}
+				vals[i] = int(val)
+			}
+			return &intsValue{value: vals}, nil
+		}
+		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+			return nil, err
+		}
+		retVal := &intsValue{value: make([]int, 0, vl/2)}
+		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadUInt16()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt16): %w", t, err)
 			}
 			retVal.value = append(retVal.value, int(val))
-			break
-		case vrraw.UnsignedLong:
+		}
+		r.rawReader.PopLimit()
+		return retVal, nil
+	case vrraw.UnsignedLong:
+		if vl%4 == 0 {
+			count := int(vl / 4)
+			vals := make([]int, count)
+			for i := 0; i < count; i++ {
+				val, err := r.rawReader.ReadUInt32()
+				if err != nil {
+					return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt32): %w", t, err)
+				}
+				vals[i] = int(val)
+			}
+			return &intsValue{value: vals}, nil
+		}
+		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+			return nil, err
+		}
+		retVal := &intsValue{value: make([]int, 0, vl/4)}
+		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadUInt32()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt32): %w", t, err)
 			}
 			retVal.value = append(retVal.value, int(val))
-			break
-		case vrraw.SignedLong:
+		}
+		r.rawReader.PopLimit()
+		return retVal, nil
+	case vrraw.SignedLong:
+		if vl%4 == 0 {
+			count := int(vl / 4)
+			vals := make([]int, count)
+			for i := 0; i < count; i++ {
+				val, err := r.rawReader.ReadInt32()
+				if err != nil {
+					return nil, fmt.Errorf("error reading int element (%v) value (ReadInt32): %w", t, err)
+				}
+				vals[i] = int(val)
+			}
+			return &intsValue{value: vals}, nil
+		}
+		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+			return nil, err
+		}
+		retVal := &intsValue{value: make([]int, 0, vl/4)}
+		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadInt32()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadInt32): %w", t, err)
 			}
 			retVal.value = append(retVal.value, int(val))
-			break
-		case vrraw.SignedShort:
+		}
+		r.rawReader.PopLimit()
+		return retVal, nil
+	case vrraw.SignedShort:
+		if vl%2 == 0 {
+			count := int(vl / 2)
+			vals := make([]int, count)
+			for i := 0; i < count; i++ {
+				val, err := r.rawReader.ReadInt16()
+				if err != nil {
+					return nil, fmt.Errorf("error reading int element (%v) value (ReadInt16): %w", t, err)
+				}
+				vals[i] = int(val)
+			}
+			return &intsValue{value: vals}, nil
+		}
+		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+			return nil, err
+		}
+		retVal := &intsValue{value: make([]int, 0, vl/2)}
+		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadInt16()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadInt16): %w", t, err)
 			}
 			retVal.value = append(retVal.value, int(val))
-			break
-		default:
-			return nil, fmt.Errorf("unable to parse integer type due to unknown VR %v", vr)
 		}
+		r.rawReader.PopLimit()
+		return retVal, nil
+	default:
+		return nil, fmt.Errorf("unable to parse integer type due to unknown VR %v", vr)
 	}
-	r.rawReader.PopLimit()
-	return retVal, err
 }
 
 // readElement reads the next element. If the next element is a sequence element,
@@ -836,32 +1050,39 @@ func (r *reader) readElement(d *Dataset, fc chan<- *frame.Frame) (*Element, erro
 	if err != nil {
 		return nil, fmt.Errorf("readElement: error when reading element tag: %w", err)
 	}
-	debug.Logf("readElement: tag: %s", t.String())
+	if debug.Enabled {
+		debug.Logf("readElement: tag: %s", t.String())
+	}
 
 	readImplicit := r.rawReader.IsImplicit()
-	if *t == tag.Item {
+	if t == tag.Item {
 		// Always read implicit for item elements
 		readImplicit = true
 	}
 
-	vr, err := r.readVR(readImplicit, *t)
+	vr, err := r.readVR(readImplicit, t)
 	if err != nil {
 		return nil, fmt.Errorf("readElement: error when reading VR for element %v: %w", t, err)
 	}
-	debug.Logf("readElement: vr: %s", vr)
+	if debug.Enabled {
+		debug.Logf("readElement: vr: %s", vr)
+	}
 
-	vl, err := r.readVL(readImplicit, *t, vr)
+	vl, err := r.readVL(readImplicit, t, vr)
 	if err != nil {
 		return nil, fmt.Errorf("readElement: error when reading VL for element %v: %w", t, err)
 	}
-	debug.Logf("readElement: vl: %d", vl)
+	if debug.Enabled {
+		debug.Logf("readElement: vl: %d", vl)
+	}
 
-	val, err := r.readValue(*t, vr, vl, readImplicit, d, fc)
+	vrKind := tag.GetVRKind(t, vr)
+	val, err := r.readValue(t, vr, vrKind, vl, readImplicit, d, fc)
 	if err != nil {
 		return nil, fmt.Errorf("readElement: error when reading value for element %v: %w", t, err)
 	}
 
-	return &Element{Tag: *t, ValueRepresentation: tag.GetVRKind(*t, vr), RawValueRepresentation: vr, ValueLength: vl, Value: val}, nil
+	return &Element{Tag: t, ValueRepresentation: vrKind, RawValueRepresentation: vr, ValueLength: vl, Value: val}, nil
 }
 
 // Read an Item object as raw bytes, useful when parsing encapsulated PixelData.
@@ -873,23 +1094,23 @@ func (r *reader) readRawItem(shouldSkip bool) ([]byte, bool, error) {
 		return nil, true, fmt.Errorf("readRawItem: error when reading item tag: %w", err)
 	}
 	// Item is always encoded implicit. PS3.6 7.5
-	vr, err := r.readVR(true, *t)
+	vr, err := r.readVR(true, t)
 	if err != nil {
 		return nil, true, fmt.Errorf("readRawItem: error when reading VR for item %v: %w", t, err)
 	}
-	vl, err := r.readVL(true, *t, vr)
+	vl, err := r.readVL(true, t, vr)
 	if err != nil {
 		return nil, true, fmt.Errorf("readRawItem: error when reading VL for item %v: %w", t, err)
 	}
 
-	if *t == tag.SequenceDelimitationItem {
+	if t == tag.SequenceDelimitationItem {
 		if vl != 0 {
 			log.Printf("SequenceDelimitationItem's VL != 0: %d", vl)
 		}
 		return nil, true, nil
 	}
-	if *t != tag.Item {
-		log.Printf("Expect Item in pixeldata but found tag %s", tag.DebugString(*t))
+	if t != tag.Item {
+		log.Printf("Expect Item in pixeldata but found tag %s", tag.DebugString(t))
 		return nil, false, nil
 	}
 	if vl == tag.VLUndefinedLength {

@@ -3,6 +3,9 @@
 
 package debug
 
+// Enabled reports whether debug logging is enabled via the "debug" build tag.
+const Enabled = false
+
 // Log only logs when the debug build flag is present.
 func Log(data string) {}
 

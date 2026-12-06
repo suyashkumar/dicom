@@ -4,7 +4,10 @@ import (
 	"fmt"
 
 	"golang.org/x/text/encoding"
-	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // CodingSystem defines how a DICOM []byte is translated into a utf8 string.
@@ -37,41 +40,87 @@ const (
 	PhoneticCodingSystem
 )
 
-// htmlEncodingNames represents a mapping of DICOM charset name to golang encoding/htmlindex name.  "" means
-// 7bit ascii.
-var htmlEncodingNames = map[string]string{
-	"":                "iso-8859-1",
-	"ISO_IR 6":        "iso-8859-1",
-	"ISO 2022 IR 6":   "iso-8859-1",
-	"ISO_IR 13":       "shift_jis",
-	"ISO 2022 IR 13":  "shift_jis",
-	"ISO_IR 100":      "iso-8859-1",
-	"ISO 2022 IR 100": "iso-8859-1",
-	"ISO_IR 101":      "iso-8859-2",
-	"ISO 2022 IR 101": "iso-8859-2",
-	"ISO_IR 109":      "iso-8859-3",
-	"ISO 2022 IR 109": "iso-8859-3",
-	"ISO_IR 110":      "iso-8859-4",
-	"ISO 2022 IR 110": "iso-8859-4",
-	"ISO_IR 126":      "iso-ir-126",
-	"ISO 2022 IR 126": "iso-ir-126",
-	"ISO_IR 127":      "iso-ir-127",
-	"ISO 2022 IR 127": "iso-ir-127",
-	"ISO_IR 138":      "iso-ir-138",
-	"ISO 2022 IR 138": "iso-ir-138",
-	"ISO_IR 144":      "iso-ir-144",
-	"ISO 2022 IR 144": "iso-ir-144",
-	"ISO_IR 148":      "iso-ir-148",
-	"ISO 2022 IR 148": "iso-ir-148",
-	"ISO 2022 IR 149": "euc-kr",
-	"ISO 2022 IR 159": "iso-2022-jp",
-	"ISO_IR 166":      "iso-ir-166",
-	"ISO 2022 IR 166": "iso-ir-166",
-	"ISO 2022 IR 87":  "iso-2022-jp",
-	"ISO 2022 IR 58":  "iso-ir-58",
-	"ISO_IR 192":      "utf8",
-	"GB18030":         "gb18030",
-	"GBK":             "gbk",
+// dicomEncodings maps DICOM Specific Character Set names directly to their
+// pre-resolved encoding.Encoding. A nil encoding indicates UTF-8 (no decoder
+// needed).
+var dicomEncodings = map[string]encoding.Encoding{
+	"":                charmap.Windows1252,
+	"ISO_IR 6":        charmap.Windows1252,
+	"ISO 2022 IR 6":   charmap.Windows1252,
+	"ISO_IR 13":       japanese.ShiftJIS,
+	"ISO 2022 IR 13":  japanese.ShiftJIS,
+	"ISO_IR 100":      charmap.Windows1252,
+	"ISO 2022 IR 100": charmap.Windows1252,
+	"ISO_IR 101":      charmap.ISO8859_2,
+	"ISO 2022 IR 101": charmap.ISO8859_2,
+	"ISO_IR 109":      charmap.ISO8859_3,
+	"ISO 2022 IR 109": charmap.ISO8859_3,
+	"ISO_IR 110":      charmap.ISO8859_4,
+	"ISO 2022 IR 110": charmap.ISO8859_4,
+	"ISO_IR 126":      charmap.ISO8859_7,
+	"ISO 2022 IR 126": charmap.ISO8859_7,
+	"ISO_IR 127":      charmap.ISO8859_6,
+	"ISO 2022 IR 127": charmap.ISO8859_6,
+	"ISO_IR 138":      charmap.ISO8859_8,
+	"ISO 2022 IR 138": charmap.ISO8859_8,
+	"ISO_IR 144":      charmap.ISO8859_5,
+	"ISO 2022 IR 144": charmap.ISO8859_5,
+	"ISO_IR 148":      charmap.Windows1254,
+	"ISO 2022 IR 148": charmap.Windows1254,
+	"ISO 2022 IR 149": korean.EUCKR,
+	"ISO 2022 IR 159": japanese.ISO2022JP,
+	"ISO_IR 166":      charmap.Windows874,
+	"ISO 2022 IR 166": charmap.Windows874,
+	"ISO 2022 IR 87":  japanese.ISO2022JP,
+	"ISO 2022 IR 58":  simplifiedchinese.GBK,
+	"ISO_IR 192":      nil,
+	"GB18030":         simplifiedchinese.GB18030,
+	"GBK":             simplifiedchinese.GBK,
+}
+
+// Precomputed reference transformers for encodings that map all 7-bit ASCII
+// bytes (< 0x80) identically to UTF-8. Escape-based encodings (ISO-2022-JP)
+// and Shift_JIS are intentionally excluded.
+var (
+	windows1252Transformer = charmap.Windows1252.NewDecoder().Transformer
+	iso8859_2Transformer   = charmap.ISO8859_2.NewDecoder().Transformer
+	iso8859_3Transformer   = charmap.ISO8859_3.NewDecoder().Transformer
+	iso8859_4Transformer   = charmap.ISO8859_4.NewDecoder().Transformer
+	iso8859_5Transformer   = charmap.ISO8859_5.NewDecoder().Transformer
+	iso8859_6Transformer   = charmap.ISO8859_6.NewDecoder().Transformer
+	iso8859_7Transformer   = charmap.ISO8859_7.NewDecoder().Transformer
+	iso8859_8Transformer   = charmap.ISO8859_8.NewDecoder().Transformer
+	windows1254Transformer = charmap.Windows1254.NewDecoder().Transformer
+	windows874Transformer  = charmap.Windows874.NewDecoder().Transformer
+	gbkTransformer         = simplifiedchinese.GBK.NewDecoder().Transformer
+	gb18030Transformer     = simplifiedchinese.GB18030.NewDecoder().Transformer
+)
+
+// IsASCIITransparent reports whether d decodes any byte slice containing only
+// 7-bit ASCII bytes (< 0x80) identically to UTF-8 without transformation.
+// It returns true when d is nil (UTF-8) and false for escape-based or
+// non-ASCII-transparent encodings (such as ISO-2022-JP and Shift_JIS).
+func IsASCIITransparent(d *encoding.Decoder) bool {
+	if d == nil {
+		return true
+	}
+	switch d.Transformer {
+	case windows1252Transformer,
+		iso8859_2Transformer,
+		iso8859_3Transformer,
+		iso8859_4Transformer,
+		iso8859_5Transformer,
+		iso8859_6Transformer,
+		iso8859_7Transformer,
+		iso8859_8Transformer,
+		windows1254Transformer,
+		windows874Transformer,
+		gbkTransformer,
+		gb18030Transformer:
+		return true
+	default:
+		return false
+	}
 }
 
 // ParseSpecificCharacterSet converts DICOM character encoding names, such as
@@ -79,31 +128,25 @@ var htmlEncodingNames = map[string]string{
 // encoding. Cf. P3.2 D.6.2.
 // https://dicom.nema.org/medical/dicom/2016d/output/chtml/part02/sect_D.6.2.html
 func ParseSpecificCharacterSet(encodingNames []string) (CodingSystem, error) {
-	var decoders []*encoding.Decoder
-	for _, name := range encodingNames {
-		var c *encoding.Decoder
-		if htmlName, ok := htmlEncodingNames[name]; !ok {
+	var decoders [3]*encoding.Decoder
+	for i, name := range encodingNames {
+		enc, ok := dicomEncodings[name]
+		if !ok {
 			// TODO(saito) Support more encodings.
 			return CodingSystem{}, fmt.Errorf("ParseSpecificCharacterSet: Unknown character set '%s'. Assuming utf-8", name)
-		} else {
-			if htmlName != "" {
-				d, err := htmlindex.Get(htmlName)
-				if err != nil {
-					panic(fmt.Sprintf("Encoding name %s (for %s) not found", name, htmlName))
-				}
-				c = d.NewDecoder()
-			}
 		}
-		decoders = append(decoders, c)
+		if i < 3 && enc != nil {
+			decoders[i] = enc.NewDecoder()
+		}
 	}
-	if len(decoders) == 0 {
+	switch len(encodingNames) {
+	case 0:
 		return CodingSystem{nil, nil, nil}, nil
-	}
-	if len(decoders) == 1 {
+	case 1:
 		return CodingSystem{decoders[0], decoders[0], decoders[0]}, nil
-	}
-	if len(decoders) == 2 {
+	case 2:
 		return CodingSystem{decoders[0], decoders[1], decoders[1]}, nil
+	default:
+		return CodingSystem{decoders[0], decoders[1], decoders[2]}, nil
 	}
-	return CodingSystem{decoders[0], decoders[1], decoders[2]}, nil
 }

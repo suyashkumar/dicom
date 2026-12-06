@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/suyashkumar/dicom/pkg/frame"
@@ -963,4 +966,144 @@ func TestWrite_OverrideMissingTransferSyntax(t *testing.T) {
 			}
 		})
 	}
+}
+
+func mustWriteBenchElement(b *testing.B, t tag.Tag, data any) *Element {
+	b.Helper()
+	elem, err := NewElement(t, data)
+	if err != nil {
+		b.Fatalf("NewElement(%v): %v", t, err)
+	}
+	return elem
+}
+
+func serializedSize(b *testing.B, ds Dataset) int64 {
+	b.Helper()
+	var buf bytes.Buffer
+	if err := Write(&buf, ds); err != nil {
+		b.Fatalf("Write: %v", err)
+	}
+	return int64(buf.Len())
+}
+
+type writeFixture struct {
+	name     string
+	opts     []WriteOption
+	withFile bool
+
+	once sync.Once
+	ds   Dataset
+	size int64
+	err  error
+}
+
+func (wf *writeFixture) load(b *testing.B) (Dataset, int64) {
+	b.Helper()
+	wf.once.Do(func() {
+		wf.ds, wf.err = ParseFile("./testdata/"+wf.name, nil)
+		if wf.err != nil {
+			return
+		}
+		var buf bytes.Buffer
+		if err := Write(&buf, wf.ds, wf.opts...); err != nil {
+			wf.err = err
+			return
+		}
+		wf.size = int64(buf.Len())
+	})
+	if wf.err != nil {
+		b.Fatalf("fixture %s setup failed: %v", wf.name, wf.err)
+	}
+	return wf.ds, wf.size
+}
+
+var writeFixtures = []*writeFixture{
+	// 1.dcm contains a VR mismatch on (0018,1200), so SkipVRVerification
+	// is required to round-trip it with Write.
+	{name: "1.dcm", opts: []WriteOption{SkipVRVerification()}, withFile: true},
+	// 4.dcm is ~7.5 MB; run Discard only to keep -benchtime=10x -count=7
+	// fast on CI while 1.dcm/File and 5.dcm/File cover *os.File syscall paths.
+	{name: "4.dcm", withFile: false},
+	{name: "5.dcm", withFile: true},
+}
+
+// BenchmarkWrite benchmarks Write across real testdata files (writing to
+// io.Discard and an *os.File) as well as synthetic OW and string-array
+// datasets.
+func BenchmarkWrite(b *testing.B) {
+	for _, wf := range writeFixtures {
+		b.Run(wf.name, func(b *testing.B) {
+			ds, size := wf.load(b)
+
+			b.Run("Discard", func(b *testing.B) {
+				b.SetBytes(size)
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if err := Write(io.Discard, ds, wf.opts...); err != nil {
+						b.Fatalf("Write: %v", err)
+					}
+				}
+			})
+
+			if wf.withFile {
+				b.Run("File", func(b *testing.B) {
+					f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+					if err != nil {
+						b.Fatalf("os.OpenFile(%s): %v", os.DevNull, err)
+					}
+					defer f.Close()
+
+					b.SetBytes(size)
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if err := Write(f, ds, wf.opts...); err != nil {
+							b.Fatalf("Write: %v", err)
+						}
+					}
+				})
+			}
+		})
+	}
+
+	b.Run("OW_1MB", func(b *testing.B) {
+		owData := make([]byte, 1<<20)
+		for i := range owData {
+			owData[i] = byte(i)
+		}
+		ds := Dataset{
+			Elements: []*Element{
+				mustWriteBenchElement(b, tag.TransferSyntaxUID, []string{uid.ExplicitVRLittleEndian}),
+				mustWriteBenchElement(b, tag.RedPaletteColorLookupTableData, owData),
+			},
+		}
+
+		b.SetBytes(serializedSize(b, ds))
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := Write(io.Discard, ds); err != nil {
+				b.Fatalf("Write: %v", err)
+			}
+		}
+	})
+
+	b.Run("Strings_1000", func(b *testing.B) {
+		vals := make([]string, 1000)
+		for i := range vals {
+			vals[i] = fmt.Sprintf("%.4f", float64(i)*0.125)
+		}
+		ds := Dataset{
+			Elements: []*Element{
+				mustWriteBenchElement(b, tag.TransferSyntaxUID, []string{uid.ExplicitVRLittleEndian}),
+				mustWriteBenchElement(b, tag.EventElapsedTimes, vals),
+			},
+		}
+
+		b.SetBytes(serializedSize(b, ds))
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := Write(io.Discard, ds); err != nil {
+				b.Fatalf("Write: %v", err)
+			}
+		}
+	})
 }

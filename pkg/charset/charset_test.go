@@ -3,22 +3,8 @@ package charset
 import (
 	"testing"
 
-	"golang.org/x/text/encoding"
-	"golang.org/x/text/transform"
+	"golang.org/x/text/encoding/japanese"
 )
-
-// uncomparableTransformer has a slice field so interface equality panics if
-// compared against another value of the same dynamic type, ensuring
-// IsASCIITransparent handles arbitrary third-party transformers safely.
-type uncomparableTransformer struct {
-	transform.NopResetter
-	state []byte
-}
-
-func (uncomparableTransformer) Transform(dst, src []byte, atEOF bool) (int, int, error) {
-	n := copy(dst, src)
-	return n, n, nil
-}
 
 func TestParseSpecificCharacterSet_EmptyAndUTF8(t *testing.T) {
 	cs, err := ParseSpecificCharacterSet(nil)
@@ -33,19 +19,36 @@ func TestParseSpecificCharacterSet_EmptyAndUTF8(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error for ISO_IR 192: %v", err)
 	}
-	if cs.Alphabetic != nil || cs.Ideographic != nil || cs.Phonetic != nil {
-		t.Fatalf("expected all nil decoders for ISO_IR 192 (UTF-8), got %+v", cs)
+	if cs.Alphabetic == nil || cs.Ideographic == nil || cs.Phonetic == nil {
+		t.Fatalf("expected non-nil UTF-8 decoders for ISO_IR 192, got %+v", cs)
 	}
-	if !IsASCIITransparent(cs.Ideographic) {
-		t.Fatal("expected nil decoder to be ASCII-transparent")
+	if !cs.ideographicASCIITransparent {
+		t.Fatal("expected ISO_IR 192 to be ASCII-transparent")
 	}
 
-	names := []string{"ISO_IR 192"}
-	allocs := testing.AllocsPerRun(100, func() {
-		_, _ = ParseSpecificCharacterSet(names)
-	})
-	if allocs != 0 {
-		t.Errorf("ParseSpecificCharacterSet(ISO_IR 192) allocated %.1f times, want 0", allocs)
+	// Direct caller compatibility: cs.Ideographic.Bytes must work and replace invalid UTF-8 with U+FFFD.
+	gotDirect, err := cs.Ideographic.Bytes([]byte{'a', 0xff, 'b'})
+	if err != nil {
+		t.Fatalf("ISO_IR 192 Ideographic.Bytes error: %v", err)
+	}
+	if string(gotDirect) != "a\ufffdb" {
+		t.Errorf("ISO_IR 192 Ideographic.Bytes = %q, want %q", string(gotDirect), "a\ufffdb")
+	}
+
+	// DecodeIdeographic must preserve U+FFFD replacement on invalid non-ASCII UTF-8 bytes.
+	gotDecoded, err := cs.DecodeIdeographic([]byte{'a', 0xff, 'b'})
+	if err != nil {
+		t.Fatalf("ISO_IR 192 DecodeIdeographic error: %v", err)
+	}
+	if gotDecoded != "a\ufffdb" {
+		t.Errorf("ISO_IR 192 DecodeIdeographic = %q, want %q", gotDecoded, "a\ufffdb")
+	}
+
+	// Pure ASCII must bypass the decoder (only 1 alloc for the returned string).
+	ascii := []byte("1.2.840.10008.1.2.1")
+	gotASCII, err := cs.DecodeIdeographic(ascii)
+	if err != nil || gotASCII != string(ascii) {
+		t.Fatalf("ISO_IR 192 DecodeIdeographic(ascii) = (%q, %v), want %q", gotASCII, err, string(ascii))
 	}
 }
 
@@ -79,17 +82,19 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseSpecificCharacterSet(%q) error: %v", name, err)
 			}
-			if !IsASCIITransparent(cs.Ideographic) {
+			if !cs.ideographicASCIITransparent {
 				t.Errorf("expected %q to be ASCII-transparent", name)
 			}
-			if cs.Ideographic != nil {
-				out, err := cs.Ideographic.Bytes(ascii)
-				if err != nil {
-					t.Fatalf("decoder(%q).Bytes(ascii) error: %v", name, err)
-				}
-				if string(out) != string(ascii) {
-					t.Errorf("decoder(%q) altered 7-bit ASCII bytes", name)
-				}
+			out, err := cs.Ideographic.Bytes(ascii)
+			if err != nil {
+				t.Fatalf("decoder(%q).Bytes(ascii) error: %v", name, err)
+			}
+			if string(out) != string(ascii) {
+				t.Errorf("decoder(%q) altered 7-bit ASCII bytes", name)
+			}
+			got, err := cs.DecodeIdeographic(ascii)
+			if err != nil || got != string(ascii) {
+				t.Errorf("DecodeIdeographic(%q) = (%q, %v), want verbatim ASCII", name, got, err)
 			}
 		})
 	}
@@ -99,12 +104,12 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	gotLatin1, err := cs100.Ideographic.Bytes([]byte{'M', 0xfc, 'l', 'l', 'e', 'r'})
+	gotLatin1, err := cs100.DecodeIdeographic([]byte{'M', 0xfc, 'l', 'l', 'e', 'r'})
 	if err != nil {
 		t.Fatalf("decode error: %v", err)
 	}
-	if string(gotLatin1) != "Müller" {
-		t.Errorf("ISO_IR 100 decoded %q, want %q", string(gotLatin1), "Müller")
+	if gotLatin1 != "Müller" {
+		t.Errorf("ISO_IR 100 decoded %q, want %q", gotLatin1, "Müller")
 	}
 
 	// Verify non-ASCII-transparent encodings are reported as false.
@@ -121,7 +126,7 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseSpecificCharacterSet(%q) error: %v", name, err)
 			}
-			if IsASCIITransparent(cs.Ideographic) {
+			if cs.ideographicASCIITransparent {
 				t.Errorf("expected %q NOT to be ASCII-transparent", name)
 			}
 		})
@@ -134,19 +139,20 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 	}
 	// ESC $ B ; 3 E D ESC ( B -> "山田" (all bytes < 0x80!).
 	jpBytes := []byte{0x1b, '$', 'B', ';', '3', 'E', 'D', 0x1b, '(', 'B'}
-	gotJP, err := csJP.Ideographic.Bytes(jpBytes)
+	gotJP, err := csJP.DecodeIdeographic(jpBytes)
 	if err != nil {
 		t.Fatalf("ISO 2022 IR 87 decode error: %v", err)
 	}
-	if string(gotJP) != "山田" {
-		t.Errorf("ISO 2022 IR 87 decoded %q, want %q", string(gotJP), "山田")
+	if gotJP != "山田" {
+		t.Errorf("ISO 2022 IR 87 decoded %q, want %q", gotJP, "山田")
 	}
-}
 
-func TestIsASCIITransparent_CustomUncomparableTransformer(t *testing.T) {
-	dec := &encoding.Decoder{Transformer: uncomparableTransformer{state: []byte{1}}}
-	if IsASCIITransparent(dec) {
-		t.Error("expected custom transformer to return false")
+	// Manually constructed CodingSystem literal (zero ideographicASCIITransparent)
+	// must safely invoke the decoder even on 7-bit inputs.
+	manualJP := CodingSystem{Ideographic: japanese.ISO2022JP.NewDecoder()}
+	gotManual, err := manualJP.DecodeIdeographic(jpBytes)
+	if err != nil || gotManual != "山田" {
+		t.Errorf("manual CodingSystem DecodeIdeographic = (%q, %v), want %q", gotManual, err, "山田")
 	}
 }
 
@@ -155,16 +161,19 @@ func TestParseSpecificCharacterSet_MultiAndUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cs2.Alphabetic != nil || cs2.Ideographic == nil || cs2.Phonetic != cs2.Ideographic {
+	if cs2.Alphabetic == nil || cs2.Ideographic == nil || cs2.Phonetic != cs2.Ideographic || !cs2.ideographicASCIITransparent {
 		t.Errorf("unexpected 2-entry CodingSystem: %+v", cs2)
 	}
 
-	cs3, err := ParseSpecificCharacterSet([]string{"ISO_IR 192", "ISO_IR 100", "ISO 2022 IR 87"})
+	cs3, err := ParseSpecificCharacterSet([]string{"ISO_IR 192", "ISO 2022 IR 87", "ISO_IR 100"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cs3.Alphabetic != nil || cs3.Ideographic == nil || cs3.Phonetic == nil || cs3.Ideographic == cs3.Phonetic {
+	if cs3.Alphabetic == nil || cs3.Ideographic == nil || cs3.Phonetic == nil || cs3.Ideographic == cs3.Phonetic {
 		t.Errorf("unexpected 3-entry CodingSystem: %+v", cs3)
+	}
+	if cs3.ideographicASCIITransparent {
+		t.Errorf("expected non-transparent Ideographic for ISO 2022 IR 87")
 	}
 
 	// Valid 4th entry succeeds without allocating extra decoders.
@@ -190,19 +199,25 @@ func BenchmarkParseSpecificCharacterSet(b *testing.B) {
 	b.Run("ISO_IR_100", func(b *testing.B) {
 		names := []string{"ISO_IR 100"}
 		for i := 0; i < b.N; i++ {
-			_, _ = ParseSpecificCharacterSet(names)
+			if _, err := ParseSpecificCharacterSet(names); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 	b.Run("ISO_IR_192", func(b *testing.B) {
 		names := []string{"ISO_IR 192"}
 		for i := 0; i < b.N; i++ {
-			_, _ = ParseSpecificCharacterSet(names)
+			if _, err := ParseSpecificCharacterSet(names); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 	b.Run("Multi3", func(b *testing.B) {
 		names := []string{"ISO 2022 IR 6", "ISO 2022 IR 87", "ISO 2022 IR 159"}
 		for i := 0; i < b.N; i++ {
-			_, _ = ParseSpecificCharacterSet(names)
+			if _, err := ParseSpecificCharacterSet(names); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }

@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unsafe"
 
 	"github.com/suyashkumar/dicom/pkg/debug"
 	"github.com/suyashkumar/dicom/pkg/vrraw"
@@ -48,14 +47,6 @@ type reader struct {
 }
 
 func (r *reader) readTag() (tag.Tag, error) {
-	if r.rawReader.BytesLeftUntilLimit() >= 4 {
-		if b, err := r.rawReader.Peek(4); err == nil {
-			bo := r.rawReader.ByteOrder()
-			t := tag.Tag{Group: bo.Uint16(b[0:2]), Element: bo.Uint16(b[2:4])}
-			_ = r.rawReader.Skip(4)
-			return t, nil
-		}
-	}
 	group, gerr := r.rawReader.ReadUInt16()
 	element, eerr := r.rawReader.ReadUInt16()
 
@@ -159,9 +150,15 @@ func (r *reader) readVR(isImplicit bool, t tag.Tag) (string, error) {
 	}
 
 	// Explicit Transfer Syntax, read 2 byte ASCII VR:
-	b, err := r.rawReader.Read2Bytes()
+	v, err := r.rawReader.ReadUInt16()
 	if err != nil {
 		return "", err
+	}
+	var b [2]byte
+	if r.rawReader.ByteOrder() == binary.BigEndian {
+		b[0], b[1] = byte(v>>8), byte(v)
+	} else {
+		b[0], b[1] = byte(v), byte(v>>8)
 	}
 	return decodeVR(b), nil
 }
@@ -833,82 +830,47 @@ func (r *reader) readString(t tag.Tag, vr string, vl uint32) (Value, error) {
 }
 
 func (r *reader) readFloat(t tag.Tag, vr string, vl uint32) (Value, error) {
-	if int64(vl) > r.rawReader.BytesLeftUntilLimit() {
-		return nil, r.rawReader.PushLimit(int64(vl))
+	if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+		return nil, err
 	}
 	if vl == 0 {
+		r.rawReader.PopLimit()
 		return &floatsValue{value: []float64{}}, nil
 	}
+	var vals []float64
 	switch vr {
 	case vrraw.FloatingPointSingle:
 		var fbuf [32]byte
-		if vl%4 == 0 {
-			count := int(vl / 4)
-			vals := make([]float64, count)
-			for i := 0; i < count; i++ {
-				val, err := r.rawReader.ReadFloat32()
-				if err != nil {
-					return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
-				}
-				// TODO(suyashkumar): revisit this hack to prevent some internal representation issues upconverting from
-				// float32 to float64. There is no loss of precision, but the value gets some additional significant digits
-				// when using golang casting. This approach prevents those artifacts, but is less efficient.
-				b := strconv.AppendFloat(fbuf[:0], float64(val), 'g', -1, 32)
-				pval, err := strconv.ParseFloat(unsafe.String(unsafe.SliceData(b), len(b)), 64)
-				if err != nil {
-					return nil, fmt.Errorf("error reading floating point element (%v) value during strconv.ParseFloat: %w", t, err)
-				}
-				vals[i] = pval
-			}
-			return &floatsValue{value: vals}, nil
-		}
-		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
-			return nil, err
-		}
-		retVal := &floatsValue{value: make([]float64, 0, vl/4)}
+		vals = make([]float64, 0, vl/4)
 		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadFloat32()
 			if err != nil {
 				return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
 			}
+			// TODO(suyashkumar): revisit this hack to prevent some internal representation issues upconverting from
+			// float32 to float64. There is no loss of precision, but the value gets some additional significant digits
+			// when using golang casting. This approach prevents those artifacts, but is less efficient.
 			b := strconv.AppendFloat(fbuf[:0], float64(val), 'g', -1, 32)
-			pval, err := strconv.ParseFloat(unsafe.String(unsafe.SliceData(b), len(b)), 64)
+			pval, err := strconv.ParseFloat(string(b), 64)
 			if err != nil {
 				return nil, fmt.Errorf("error reading floating point element (%v) value during strconv.ParseFloat: %w", t, err)
 			}
-			retVal.value = append(retVal.value, pval)
+			vals = append(vals, pval)
 		}
-		r.rawReader.PopLimit()
-		return retVal, nil
 	case vrraw.FloatingPointDouble:
-		if vl%8 == 0 {
-			count := int(vl / 8)
-			vals := make([]float64, count)
-			for i := 0; i < count; i++ {
-				val, err := r.rawReader.ReadFloat64()
-				if err != nil {
-					return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
-				}
-				vals[i] = val
-			}
-			return &floatsValue{value: vals}, nil
-		}
-		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
-			return nil, err
-		}
-		retVal := &floatsValue{value: make([]float64, 0, vl/8)}
+		vals = make([]float64, 0, vl/8)
 		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadFloat64()
 			if err != nil {
 				return nil, fmt.Errorf("error reading floating point element (%v) value: %w", t, err)
 			}
-			retVal.value = append(retVal.value, val)
+			vals = append(vals, val)
 		}
-		r.rawReader.PopLimit()
-		return retVal, nil
 	default:
 		return nil, fmt.Errorf("error reading floating point element(%v) value: unsupported VR: %w", t, errorUnableToParseFloat)
 	}
+	r.rawReader.PopLimit()
+	return &floatsValue{value: vals}, nil
 }
 
 func (r *reader) readDate(t tag.Tag, vr string, vl uint32) (Value, error) {
@@ -924,120 +886,56 @@ func (r *reader) readDate(t tag.Tag, vr string, vl uint32) (Value, error) {
 
 func (r *reader) readInt(t tag.Tag, vr string, vl uint32) (Value, error) {
 	// TODO: add other integer types here
-	if int64(vl) > r.rawReader.BytesLeftUntilLimit() {
-		return nil, r.rawReader.PushLimit(int64(vl))
+	if err := r.rawReader.PushLimit(int64(vl)); err != nil {
+		return nil, err
 	}
 	if vl == 0 {
+		r.rawReader.PopLimit()
 		return &intsValue{value: []int{}}, nil
 	}
+	var vals []int
 	switch vr {
 	case vrraw.UnsignedShort, vrraw.AttributeTag:
-		if vl%2 == 0 {
-			count := int(vl / 2)
-			vals := make([]int, count)
-			for i := 0; i < count; i++ {
-				val, err := r.rawReader.ReadUInt16()
-				if err != nil {
-					return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt16): %w", t, err)
-				}
-				vals[i] = int(val)
-			}
-			return &intsValue{value: vals}, nil
-		}
-		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
-			return nil, err
-		}
-		retVal := &intsValue{value: make([]int, 0, vl/2)}
+		vals = make([]int, 0, vl/2)
 		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadUInt16()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt16): %w", t, err)
 			}
-			retVal.value = append(retVal.value, int(val))
+			vals = append(vals, int(val))
 		}
-		r.rawReader.PopLimit()
-		return retVal, nil
 	case vrraw.UnsignedLong:
-		if vl%4 == 0 {
-			count := int(vl / 4)
-			vals := make([]int, count)
-			for i := 0; i < count; i++ {
-				val, err := r.rawReader.ReadUInt32()
-				if err != nil {
-					return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt32): %w", t, err)
-				}
-				vals[i] = int(val)
-			}
-			return &intsValue{value: vals}, nil
-		}
-		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
-			return nil, err
-		}
-		retVal := &intsValue{value: make([]int, 0, vl/4)}
+		vals = make([]int, 0, vl/4)
 		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadUInt32()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadUInt32): %w", t, err)
 			}
-			retVal.value = append(retVal.value, int(val))
+			vals = append(vals, int(val))
 		}
-		r.rawReader.PopLimit()
-		return retVal, nil
 	case vrraw.SignedLong:
-		if vl%4 == 0 {
-			count := int(vl / 4)
-			vals := make([]int, count)
-			for i := 0; i < count; i++ {
-				val, err := r.rawReader.ReadInt32()
-				if err != nil {
-					return nil, fmt.Errorf("error reading int element (%v) value (ReadInt32): %w", t, err)
-				}
-				vals[i] = int(val)
-			}
-			return &intsValue{value: vals}, nil
-		}
-		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
-			return nil, err
-		}
-		retVal := &intsValue{value: make([]int, 0, vl/4)}
+		vals = make([]int, 0, vl/4)
 		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadInt32()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadInt32): %w", t, err)
 			}
-			retVal.value = append(retVal.value, int(val))
+			vals = append(vals, int(val))
 		}
-		r.rawReader.PopLimit()
-		return retVal, nil
 	case vrraw.SignedShort:
-		if vl%2 == 0 {
-			count := int(vl / 2)
-			vals := make([]int, count)
-			for i := 0; i < count; i++ {
-				val, err := r.rawReader.ReadInt16()
-				if err != nil {
-					return nil, fmt.Errorf("error reading int element (%v) value (ReadInt16): %w", t, err)
-				}
-				vals[i] = int(val)
-			}
-			return &intsValue{value: vals}, nil
-		}
-		if err := r.rawReader.PushLimit(int64(vl)); err != nil {
-			return nil, err
-		}
-		retVal := &intsValue{value: make([]int, 0, vl/2)}
+		vals = make([]int, 0, vl/2)
 		for !r.rawReader.IsLimitExhausted() {
 			val, err := r.rawReader.ReadInt16()
 			if err != nil {
 				return nil, fmt.Errorf("error reading int element (%v) value (ReadInt16): %w", t, err)
 			}
-			retVal.value = append(retVal.value, int(val))
+			vals = append(vals, int(val))
 		}
-		r.rawReader.PopLimit()
-		return retVal, nil
 	default:
 		return nil, fmt.Errorf("unable to parse integer type due to unknown VR %v", vr)
 	}
+	r.rawReader.PopLimit()
+	return &intsValue{value: vals}, nil
 }
 
 // readElement reads the next element. If the next element is a sequence element,

@@ -59,28 +59,10 @@ func IsPrivate(group uint16) bool {
 	return group%2 == 1
 }
 
-const hexDigits = "0123456789abcdef"
-
-func formatTag(buf *[11]byte, t Tag) {
-	buf[0] = '('
-	buf[1] = hexDigits[t.Group>>12]
-	buf[2] = hexDigits[(t.Group>>8)&0xf]
-	buf[3] = hexDigits[(t.Group>>4)&0xf]
-	buf[4] = hexDigits[t.Group&0xf]
-	buf[5] = ','
-	buf[6] = hexDigits[t.Element>>12]
-	buf[7] = hexDigits[(t.Element>>8)&0xf]
-	buf[8] = hexDigits[(t.Element>>4)&0xf]
-	buf[9] = hexDigits[t.Element&0xf]
-	buf[10] = ')'
-}
-
 // String returns a string of form "(0008,1234)", where 0x0008 is t.Group,
 // 0x1234 is t.Element.
 func (t Tag) String() string {
-	var buf [11]byte
-	formatTag(&buf, t)
-	return string(buf[:])
+	return fmt.Sprintf("(%04x,%04x)", t.Group, t.Element)
 }
 
 // Tags represents a set of Tag structs.
@@ -101,7 +83,7 @@ func (t Tags) Contains(item *Tag) bool {
 type Info struct {
 	Tag Tag
 	// List of all possible data encodings for this tag, e.g., "UL", "CS", etc.
-	// At least one entry is present.
+	// At least one entry is present. Callers must not mutate this slice.
 	VRs []string
 	// Human-readable name of the tag appropriately formatted for printing, e.g., "Pixel Data"
 	Name string
@@ -194,7 +176,8 @@ func GetVRKind(tag Tag, vr string) VRKind {
 var genericGroupLengthVRs = []string{"UL"}
 
 // Lookup finds information about the given tag without allocating an error
-// when the tag is not found in the dictionary.
+// when the tag is not found in the dictionary. Callers must not mutate the
+// returned Info.VRs slice.
 func Lookup(tag Tag) (Info, bool) {
 	entry, ok := tagDict[tag]
 	if !ok {
@@ -209,6 +192,7 @@ func Lookup(tag Tag) (Info, bool) {
 
 // Find finds information about the given tag. If the tag is not part of
 // the DICOM standard, or is retired from the standard, it returns an error.
+// Callers must not mutate the returned Info.VRs slice.
 func Find(tag Tag) (Info, error) {
 	entry, ok := Lookup(tag)
 	if !ok {
@@ -251,27 +235,14 @@ func FindByName(name string) (Info, error) {
 // DebugString returns a human-readable diagnostic string for the tag, in format
 // "(group, elem)[name]".
 func DebugString(tag Tag) string {
-	var suffix string
-	if e, ok := Lookup(tag); ok {
-		suffix = e.Keyword
-	} else if IsPrivate(tag.Group) {
-		suffix = "private"
-	} else {
-		suffix = "??"
+	e, ok := Lookup(tag)
+	if !ok {
+		if IsPrivate(tag.Group) {
+			return fmt.Sprintf("(%04x,%04x)[private]", tag.Group, tag.Element)
+		}
+		return fmt.Sprintf("(%04x,%04x)[??]", tag.Group, tag.Element)
 	}
-	var stackBuf [64]byte
-	var buf []byte
-	total := 11 + 1 + len(suffix) + 1
-	if total <= len(stackBuf) {
-		buf = stackBuf[:total]
-	} else {
-		buf = make([]byte, total)
-	}
-	formatTag((*[11]byte)(buf[:11]), tag)
-	buf[11] = '['
-	copy(buf[12:], suffix)
-	buf[total-1] = ']'
-	return string(buf)
+	return fmt.Sprintf("(%04x,%04x)[%s]", tag.Group, tag.Element, e.Keyword)
 }
 
 // Split a tag into a group and element, represented as a hex value

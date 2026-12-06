@@ -2,6 +2,7 @@ package dicomio
 
 import (
 	"bufio"
+	"bytes"
 	"compress/flate"
 	"encoding/binary"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"math"
 
 	"github.com/suyashkumar/dicom/pkg/charset"
-	"golang.org/x/text/encoding"
 )
 
 var (
@@ -24,6 +24,10 @@ var (
 // Reader should read until EOF.
 const LimitReadUntilEOF = -9999
 
+// maxReadStringPrealloc caps the upfront slice allocation in ReadString so
+// malformed huge lengths under LimitReadUntilEOF cannot OOM or panic on 32-bit.
+const maxReadStringPrealloc = 64 * 1024
+
 type Reader struct {
 	in         *bufio.Reader
 	bo         binary.ByteOrder
@@ -34,9 +38,8 @@ type Reader struct {
 	// cs represents the CodingSystem to use when reading the string. If a
 	// particular encoding.Decoder within this CodingSystem is nil, assume
 	// UTF-8.
-	cs                          charset.CodingSystem
-	ideographicASCIITransparent bool
-	scratch                     [128]byte
+	cs      charset.CodingSystem
+	scratch [128]byte
 }
 
 // NewReader creates and returns a new *dicomio.Reader.
@@ -101,6 +104,24 @@ func (r *Reader) readExact(p []byte) error {
 	return io.ErrUnexpectedEOF
 }
 
+// readN returns exactly n bytes (n <= len(r.scratch)) using the buffered Peek
+// fast path when available and falling back to readExact into r.scratch.
+// The returned slice is only valid until the next read on r.
+func (r *Reader) readN(n int) ([]byte, error) {
+	if r.in.Buffered() >= n && r.BytesLeftUntilLimit() >= int64(n) {
+		if b, err := r.in.Peek(n); err == nil {
+			_, _ = r.in.Discard(n)
+			r.bytesRead += int64(n)
+			return b, nil
+		}
+	}
+	b := r.scratch[:n]
+	if err := r.readExact(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 // ReadUInt8 reads an uint8 from the underlying *Reader.
 func (r *Reader) ReadUInt8() (uint8, error) {
 	if r.BytesLeftUntilLimit() <= 0 {
@@ -116,34 +137,20 @@ func (r *Reader) ReadUInt8() (uint8, error) {
 
 // ReadUInt16 reads an uint16 from the underlying *Reader.
 func (r *Reader) ReadUInt16() (uint16, error) {
-	if r.in.Buffered() >= 2 && r.BytesLeftUntilLimit() >= 2 {
-		if b, err := r.in.Peek(2); err == nil {
-			v := r.bo.Uint16(b)
-			_, _ = r.in.Discard(2)
-			r.bytesRead += 2
-			return v, nil
-		}
-	}
-	if err := r.readExact(r.scratch[:2]); err != nil {
+	b, err := r.readN(2)
+	if err != nil {
 		return 0, err
 	}
-	return r.bo.Uint16(r.scratch[:2]), nil
+	return r.bo.Uint16(b), nil
 }
 
 // ReadUInt32 reads an uint32 from the underlying *Reader.
 func (r *Reader) ReadUInt32() (uint32, error) {
-	if r.in.Buffered() >= 4 && r.BytesLeftUntilLimit() >= 4 {
-		if b, err := r.in.Peek(4); err == nil {
-			v := r.bo.Uint32(b)
-			_, _ = r.in.Discard(4)
-			r.bytesRead += 4
-			return v, nil
-		}
-	}
-	if err := r.readExact(r.scratch[:4]); err != nil {
+	b, err := r.readN(4)
+	if err != nil {
 		return 0, err
 	}
-	return r.bo.Uint32(r.scratch[:4]), nil
+	return r.bo.Uint32(b), nil
 }
 
 // ReadInt16 reads an int16 from the underlying *Reader.
@@ -169,56 +176,11 @@ func (r *Reader) ReadFloat32() (float32, error) {
 
 // ReadFloat64 reads a float64 from the underlying *Reader.
 func (r *Reader) ReadFloat64() (float64, error) {
-	if r.in.Buffered() >= 8 && r.BytesLeftUntilLimit() >= 8 {
-		if b, err := r.in.Peek(8); err == nil {
-			v := r.bo.Uint64(b)
-			_, _ = r.in.Discard(8)
-			r.bytesRead += 8
-			return math.Float64frombits(v), nil
-		}
-	}
-	if err := r.readExact(r.scratch[:8]); err != nil {
+	b, err := r.readN(8)
+	if err != nil {
 		return 0, err
 	}
-	return math.Float64frombits(r.bo.Uint64(r.scratch[:8])), nil
-}
-
-// Read2Bytes reads 2 raw bytes from the underlying *Reader without applying
-// any character set decoding.
-func (r *Reader) Read2Bytes() ([2]byte, error) {
-	var out [2]byte
-	if r.in.Buffered() >= 2 && r.BytesLeftUntilLimit() >= 2 {
-		if b, err := r.in.Peek(2); err == nil {
-			out[0] = b[0]
-			out[1] = b[1]
-			_, _ = r.in.Discard(2)
-			r.bytesRead += 2
-			return out, nil
-		}
-	}
-	if err := r.readExact(r.scratch[:2]); err != nil {
-		return out, err
-	}
-	out[0] = r.scratch[0]
-	out[1] = r.scratch[1]
-	return out, nil
-}
-
-func isASCII(data []byte) bool {
-	for _, b := range data {
-		if b >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
-func decodeString(data []byte, d *encoding.Decoder) (string, error) {
-	bytes, err := d.Bytes(data)
-	if err != nil {
-		return "", err
-	}
-	return string(bytes), nil
+	return math.Float64frombits(r.bo.Uint64(b)), nil
 }
 
 // ReadString reads a string from the underlying *Reader.
@@ -227,15 +189,31 @@ func (r *Reader) ReadString(n uint32) (string, error) {
 		return "", nil
 	}
 	left := r.BytesLeftUntilLimit()
-	if int64(n) <= left && n <= uint32(r.in.Buffered()) {
-		if b, err := r.in.Peek(int(n)); err == nil {
-			var s string
-			var decErr error
-			if r.cs.Ideographic == nil || (r.ideographicASCIITransparent && isASCII(b)) {
-				s = string(b)
-			} else {
-				s, decErr = decodeString(b, r.cs.Ideographic)
+	if left <= 0 {
+		return "", io.EOF
+	}
+	if int64(n) > left {
+		var drained int64
+		for drained < left {
+			chunk := left - drained
+			if chunk > math.MaxInt {
+				chunk = math.MaxInt
 			}
+			d, err := r.in.Discard(int(chunk))
+			drained += int64(d)
+			r.bytesRead += int64(d)
+			if err != nil {
+				if errors.Is(err, io.EOF) && drained > 0 {
+					return "", io.ErrUnexpectedEOF
+				}
+				return "", err
+			}
+		}
+		return "", io.ErrUnexpectedEOF
+	}
+	if int64(n) <= int64(r.in.Buffered()) {
+		if b, err := r.in.Peek(int(n)); err == nil {
+			s, decErr := r.cs.DecodeIdeographic(b)
 			_, _ = r.in.Discard(int(n))
 			r.bytesRead += int64(n)
 			if decErr != nil {
@@ -245,19 +223,31 @@ func (r *Reader) ReadString(n uint32) (string, error) {
 		}
 	}
 
-	var data []byte
 	if n <= uint32(len(r.scratch)) {
-		data = r.scratch[:n]
-	} else {
-		data = make([]byte, n)
+		data := r.scratch[:n]
+		if err := r.readExact(data); err != nil {
+			return "", err
+		}
+		return r.cs.DecodeIdeographic(data)
 	}
-	if err := r.readExact(data); err != nil {
+	if n <= maxReadStringPrealloc {
+		data := make([]byte, n)
+		if err := r.readExact(data); err != nil {
+			return "", err
+		}
+		return r.cs.DecodeIdeographic(data)
+	}
+
+	var buf bytes.Buffer
+	copied, err := io.CopyN(&buf, r.in, int64(n))
+	r.bytesRead += copied
+	if err != nil {
+		if errors.Is(err, io.EOF) && copied > 0 {
+			return "", io.ErrUnexpectedEOF
+		}
 		return "", err
 	}
-	if r.cs.Ideographic == nil || (r.ideographicASCIITransparent && isASCII(data)) {
-		return string(data), nil
-	}
-	return decodeString(data, r.cs.Ideographic)
+	return r.cs.DecodeIdeographic(buf.Bytes())
 }
 
 // Skip skips the *Reader ahead by n bytes.
@@ -343,7 +333,6 @@ func (r *Reader) IsImplicit() bool { return r.implicit }
 // is called.
 func (r *Reader) SetCodingSystem(cs charset.CodingSystem) {
 	r.cs = cs
-	r.ideographicASCIITransparent = charset.IsASCIITransparent(cs.Ideographic)
 }
 
 // Peek reads and returns the next n bytes (if possible) without advancing the

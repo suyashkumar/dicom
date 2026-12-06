@@ -37,26 +37,28 @@ func TestReadVR_ExplicitAndImplicit(t *testing.T) {
 	}
 	buf.WriteString("ZZ") // unknown explicit VR fallback
 
-	br := bufio.NewReader(bytes.NewReader(buf.Bytes()))
-	_, _ = br.Peek(1)
-	raw := dicomio.NewReader(br, binary.LittleEndian, int64(buf.Len()))
-	// Even with an escape-based charset configured, explicit VR must bypass charset decoding.
-	cs, err := charset.ParseSpecificCharacterSet([]string{"ISO 2022 IR 87"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw.SetCodingSystem(cs)
-	r := &reader{rawReader: raw}
-
-	for _, want := range allVRs {
-		got, err := r.readVR(false, tag.PatientName)
-		if err != nil || got != want {
-			t.Fatalf("readVR(explicit) = (%q, %v), want (%q, nil)", got, err, want)
+	for _, bo := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		br := bufio.NewReader(bytes.NewReader(buf.Bytes()))
+		_, _ = br.Peek(1)
+		raw := dicomio.NewReader(br, bo, int64(buf.Len()))
+		// Even with an escape-based charset configured, explicit VR must bypass charset decoding.
+		cs, err := charset.ParseSpecificCharacterSet([]string{"ISO 2022 IR 87"})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	gotUnknown, err := r.readVR(false, tag.PatientName)
-	if err != nil || gotUnknown != "ZZ" {
-		t.Fatalf("readVR(explicit unknown) = (%q, %v), want (\"ZZ\", nil)", gotUnknown, err)
+		raw.SetCodingSystem(cs)
+		r := &reader{rawReader: raw}
+
+		for _, want := range allVRs {
+			got, err := r.readVR(false, tag.PatientName)
+			if err != nil || got != want {
+				t.Fatalf("readVR(explicit, %v) = (%q, %v), want (%q, nil)", bo, got, err, want)
+			}
+		}
+		gotUnknown, err := r.readVR(false, tag.PatientName)
+		if err != nil || gotUnknown != "ZZ" {
+			t.Fatalf("readVR(explicit unknown, %v) = (%q, %v), want (\"ZZ\", nil)", bo, gotUnknown, err)
+		}
 	}
 
 	// Verify 0 allocations for known explicit VR.
@@ -74,6 +76,7 @@ func TestReadVR_ExplicitAndImplicit(t *testing.T) {
 	}
 
 	// Implicit VR checks including PixelData -> OW, GenericGroupLength -> UL, and private miss -> UN (0 allocs).
+	r := &reader{rawReader: dicomio.NewReader(bufio.NewReader(bytes.NewReader(nil)), binary.LittleEndian, 0)}
 	if got, err := r.readVR(true, tag.PixelData); err != nil || got != "OW" {
 		t.Errorf("readVR(implicit PixelData) = (%q, %v), want OW", got, err)
 	}
@@ -92,6 +95,39 @@ func TestReadVR_ExplicitAndImplicit(t *testing.T) {
 	})
 	if implicitMissAllocs != 0 {
 		t.Errorf("readVR(implicit private miss) allocated %.1f times, want 0", implicitMissAllocs)
+	}
+}
+
+type partialErrReader struct {
+	data  []byte
+	err   error
+	reads int
+}
+
+func (p *partialErrReader) Read(dst []byte) (int, error) {
+	p.reads++
+	if p.reads == 1 {
+		n := copy(dst, p.data)
+		return n, p.err
+	}
+	return 0, io.EOF
+}
+
+func TestReadTag_PreservesPartialReadError(t *testing.T) {
+	errCustom := errors.New("custom underlying read error")
+	pr := &partialErrReader{
+		data: []byte{0x10, 0x00},
+		err:  errCustom,
+	}
+	r := &reader{
+		rawReader: dicomio.NewReader(bufio.NewReader(pr), binary.LittleEndian, dicomio.LimitReadUntilEOF),
+	}
+	_, err := r.readTag()
+	if !errors.Is(err, errCustom) {
+		t.Fatalf("readTag() error = %v, want %v", err, errCustom)
+	}
+	if pr.reads != 1 {
+		t.Fatalf("underlying reader Read() called %d times, want 1", pr.reads)
 	}
 }
 
@@ -366,7 +402,9 @@ func BenchmarkReadFloat_FL1000(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		br.Reset(raw)
 		bufioR.Reset(br)
-		_, _ = r.readFloat(tag.Tag{}, vrraw.FloatingPointSingle, uint32(len(raw)))
+		if _, err := r.readFloat(tag.Tag{}, vrraw.FloatingPointSingle, uint32(len(raw))); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -380,6 +418,8 @@ func BenchmarkReadString_LongDS(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		br.Reset(raw)
 		bufioR.Reset(br)
-		_, _ = r.readString(tag.Tag{}, vrraw.DecimalString, uint32(len(raw)))
+		if _, err := r.readString(tag.Tag{}, vrraw.DecimalString, uint32(len(raw))); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

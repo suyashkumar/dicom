@@ -2,6 +2,7 @@ package dicomio
 
 import (
 	"bufio"
+	"bytes"
 	"compress/flate"
 	"encoding/binary"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"math"
 
 	"github.com/suyashkumar/dicom/pkg/charset"
-	"golang.org/x/text/encoding"
 )
 
 var (
@@ -24,6 +24,10 @@ var (
 // Reader should read until EOF.
 const LimitReadUntilEOF = -9999
 
+// maxReadStringPrealloc caps the upfront slice allocation in ReadString so
+// malformed huge lengths under LimitReadUntilEOF cannot OOM or panic on 32-bit.
+const maxReadStringPrealloc = 64 * 1024
+
 type Reader struct {
 	in         *bufio.Reader
 	bo         binary.ByteOrder
@@ -34,7 +38,8 @@ type Reader struct {
 	// cs represents the CodingSystem to use when reading the string. If a
 	// particular encoding.Decoder within this CodingSystem is nil, assume
 	// UTF-8.
-	cs charset.CodingSystem
+	cs      charset.CodingSystem
+	scratch [128]byte
 }
 
 // NewReader creates and returns a new *dicomio.Reader.
@@ -55,8 +60,9 @@ func (r *Reader) BytesLeftUntilLimit() int64 {
 }
 
 func (r *Reader) Read(p []byte) (int, error) {
+	left := r.BytesLeftUntilLimit()
 	// Check if we've hit the limit
-	if r.BytesLeftUntilLimit() <= 0 {
+	if left <= 0 {
 		if len(p) == 0 {
 			return 0, nil
 		}
@@ -65,8 +71,8 @@ func (r *Reader) Read(p []byte) (int, error) {
 
 	// If asking for more than we have left, just return whatever we've got left
 	// TODO: return a special kind of error if this situation occurs to inform the caller
-	if int64(len(p)) > r.BytesLeftUntilLimit() {
-		p = p[:r.BytesLeftUntilLimit()]
+	if int64(len(p)) > left {
+		p = p[:left]
 	}
 	n, err := r.in.Read(p)
 	if n >= 0 {
@@ -75,78 +81,170 @@ func (r *Reader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// readExact reads exactly len(p) bytes from r.in respecting r.limit, matching
+// io.ReadFull(r, p) EOF vs ErrUnexpectedEOF semantics.
+func (r *Reader) readExact(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
+	left := r.BytesLeftUntilLimit()
+	if left <= 0 {
+		return io.EOF
+	}
+	if int64(len(p)) <= left {
+		n, err := io.ReadFull(r.in, p)
+		r.bytesRead += int64(n)
+		return err
+	}
+	n, err := io.ReadFull(r.in, p[:left])
+	r.bytesRead += int64(n)
+	if err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
+}
+
+// readN returns exactly n bytes (n <= len(r.scratch)) using the buffered Peek
+// fast path when available and falling back to readExact into r.scratch.
+// The returned slice is only valid until the next read on r.
+func (r *Reader) readN(n int) ([]byte, error) {
+	if r.in.Buffered() >= n && r.BytesLeftUntilLimit() >= int64(n) {
+		if b, err := r.in.Peek(n); err == nil {
+			_, _ = r.in.Discard(n)
+			r.bytesRead += int64(n)
+			return b, nil
+		}
+	}
+	b := r.scratch[:n]
+	if err := r.readExact(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 // ReadUInt8 reads an uint8 from the underlying *Reader.
 func (r *Reader) ReadUInt8() (uint8, error) {
-	var out uint8
-	err := binary.Read(r, r.bo, &out)
-	return out, err
+	if r.BytesLeftUntilLimit() <= 0 {
+		return 0, io.EOF
+	}
+	b, err := r.in.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	r.bytesRead++
+	return b, nil
 }
 
 // ReadUInt16 reads an uint16 from the underlying *Reader.
 func (r *Reader) ReadUInt16() (uint16, error) {
-	var out uint16
-	err := binary.Read(r, r.bo, &out)
-	return out, err
+	b, err := r.readN(2)
+	if err != nil {
+		return 0, err
+	}
+	return r.bo.Uint16(b), nil
 }
 
 // ReadUInt32 reads an uint32 from the underlying *Reader.
 func (r *Reader) ReadUInt32() (uint32, error) {
-	var out uint32
-	err := binary.Read(r, r.bo, &out)
-	return out, err
+	b, err := r.readN(4)
+	if err != nil {
+		return 0, err
+	}
+	return r.bo.Uint32(b), nil
 }
 
 // ReadInt16 reads an int16 from the underlying *Reader.
 func (r *Reader) ReadInt16() (int16, error) {
-	var out int16
-	err := binary.Read(r, r.bo, &out)
-	return out, err
+	v, err := r.ReadUInt16()
+	return int16(v), err
 }
 
 // ReadInt32 reads an int32 from the underlying *Reader.
 func (r *Reader) ReadInt32() (int32, error) {
-	var out int32
-	err := binary.Read(r, r.bo, &out)
-	return out, err
+	v, err := r.ReadUInt32()
+	return int32(v), err
 }
 
 // ReadFloat32 reads a float32 from the underlying *Reader.
 func (r *Reader) ReadFloat32() (float32, error) {
-	var out float32
-	err := binary.Read(r, r.bo, &out)
-	return out, err
+	v, err := r.ReadUInt32()
+	if err != nil {
+		return 0, err
+	}
+	return math.Float32frombits(v), nil
 }
 
 // ReadFloat64 reads a float64 from the underlying *Reader.
 func (r *Reader) ReadFloat64() (float64, error) {
-	var out float64
-	err := binary.Read(r, r.bo, &out)
-	return out, err
-}
-
-func internalReadString(data []byte, d *encoding.Decoder) (string, error) {
-	if len(data) == 0 {
-		return "", nil
-	}
-	if d == nil {
-		// Assume UTF-8
-		return string(data), nil
-	}
-	bytes, err := d.Bytes(data)
+	b, err := r.readN(8)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-	return string(bytes), nil
+	return math.Float64frombits(r.bo.Uint64(b)), nil
 }
 
 // ReadString reads a string from the underlying *Reader.
 func (r *Reader) ReadString(n uint32) (string, error) {
-	data := make([]byte, n)
-	_, err := io.ReadFull(r, data)
+	if n == 0 {
+		return "", nil
+	}
+	left := r.BytesLeftUntilLimit()
+	if left <= 0 {
+		return "", io.EOF
+	}
+	if int64(n) > left {
+		var drained int64
+		for drained < left {
+			chunk := left - drained
+			if chunk > math.MaxInt {
+				chunk = math.MaxInt
+			}
+			d, err := r.in.Discard(int(chunk))
+			drained += int64(d)
+			r.bytesRead += int64(d)
+			if err != nil {
+				if errors.Is(err, io.EOF) && drained > 0 {
+					return "", io.ErrUnexpectedEOF
+				}
+				return "", err
+			}
+		}
+		return "", io.ErrUnexpectedEOF
+	}
+	if int64(n) <= int64(r.in.Buffered()) {
+		if b, err := r.in.Peek(int(n)); err == nil {
+			s, decErr := r.cs.DecodeIdeographic(b)
+			_, _ = r.in.Discard(int(n))
+			r.bytesRead += int64(n)
+			return s, decErr
+		}
+	}
+
+	if n <= uint32(len(r.scratch)) {
+		data := r.scratch[:n]
+		if err := r.readExact(data); err != nil {
+			return "", err
+		}
+		return r.cs.DecodeIdeographic(data)
+	}
+	if n <= maxReadStringPrealloc {
+		data := make([]byte, n)
+		if err := r.readExact(data); err != nil {
+			return "", err
+		}
+		return r.cs.DecodeIdeographic(data)
+	}
+
+	var buf bytes.Buffer
+	copied, err := io.CopyN(&buf, r.in, int64(n))
+	r.bytesRead += copied
 	if err != nil {
+		if errors.Is(err, io.EOF) && copied > 0 {
+			return "", io.ErrUnexpectedEOF
+		}
 		return "", err
 	}
-	return internalReadString(data, r.cs.Ideographic)
+	return r.cs.DecodeIdeographic(buf.Bytes())
 }
 
 // Skip skips the *Reader ahead by n bytes.
@@ -155,10 +253,23 @@ func (r *Reader) Skip(n int64) error {
 		// not enough left to skip
 		return ErrorInsufficientBytesLeft
 	}
+	if n <= 0 {
+		return nil
+	}
 
-	_, err := io.CopyN(io.Discard, r, n)
-
-	return err
+	for n > 0 {
+		chunk := n
+		if chunk > math.MaxInt {
+			chunk = math.MaxInt
+		}
+		discarded, err := r.in.Discard(int(chunk))
+		r.bytesRead += int64(discarded)
+		n -= int64(discarded)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PushLimit creates a limit n bytes from the current position.

@@ -4,7 +4,11 @@ import (
 	"fmt"
 
 	"golang.org/x/text/encoding"
-	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/unicode"
 )
 
 // CodingSystem defines how a DICOM []byte is translated into a utf8 string.
@@ -20,6 +24,13 @@ type CodingSystem struct {
 	Alphabetic  *encoding.Decoder
 	Ideographic *encoding.Decoder
 	Phonetic    *encoding.Decoder
+
+	// transparentIdeographic records the Ideographic decoder pointer when
+	// ParseSpecificCharacterSet constructed it from an ASCII-transparent
+	// encoding. Comparing against Ideographic ensures mutating Ideographic
+	// after ParseSpecificCharacterSet cannot silently bypass the new decoder.
+	// Zero value (nil) is safe for manually constructed CodingSystem values.
+	transparentIdeographic *encoding.Decoder
 }
 
 // CodingSystemType defines the where the coding system is going to be
@@ -37,41 +48,71 @@ const (
 	PhoneticCodingSystem
 )
 
-// htmlEncodingNames represents a mapping of DICOM charset name to golang encoding/htmlindex name.  "" means
-// 7bit ascii.
-var htmlEncodingNames = map[string]string{
-	"":                "iso-8859-1",
-	"ISO_IR 6":        "iso-8859-1",
-	"ISO 2022 IR 6":   "iso-8859-1",
-	"ISO_IR 13":       "shift_jis",
-	"ISO 2022 IR 13":  "shift_jis",
-	"ISO_IR 100":      "iso-8859-1",
-	"ISO 2022 IR 100": "iso-8859-1",
-	"ISO_IR 101":      "iso-8859-2",
-	"ISO 2022 IR 101": "iso-8859-2",
-	"ISO_IR 109":      "iso-8859-3",
-	"ISO 2022 IR 109": "iso-8859-3",
-	"ISO_IR 110":      "iso-8859-4",
-	"ISO 2022 IR 110": "iso-8859-4",
-	"ISO_IR 126":      "iso-ir-126",
-	"ISO 2022 IR 126": "iso-ir-126",
-	"ISO_IR 127":      "iso-ir-127",
-	"ISO 2022 IR 127": "iso-ir-127",
-	"ISO_IR 138":      "iso-ir-138",
-	"ISO 2022 IR 138": "iso-ir-138",
-	"ISO_IR 144":      "iso-ir-144",
-	"ISO 2022 IR 144": "iso-ir-144",
-	"ISO_IR 148":      "iso-ir-148",
-	"ISO 2022 IR 148": "iso-ir-148",
-	"ISO 2022 IR 149": "euc-kr",
-	"ISO 2022 IR 159": "iso-2022-jp",
-	"ISO_IR 166":      "iso-ir-166",
-	"ISO 2022 IR 166": "iso-ir-166",
-	"ISO 2022 IR 87":  "iso-2022-jp",
-	"ISO 2022 IR 58":  "iso-ir-58",
-	"ISO_IR 192":      "utf8",
-	"GB18030":         "gb18030",
-	"GBK":             "gbk",
+type dicomEncoding struct {
+	enc              encoding.Encoding
+	asciiTransparent bool
+}
+
+// dicomEncodings maps DICOM Specific Character Set names directly to their
+// pre-resolved encoding.Encoding and whether all 7-bit ASCII bytes (< 0x80)
+// decode identically to UTF-8 without transformation. Escape-based encodings
+// (ISO-2022-JP), Shift_JIS, and EUC-KR are marked false.
+var dicomEncodings = map[string]dicomEncoding{
+	"":                {charmap.Windows1252, true},
+	"ISO_IR 6":        {charmap.Windows1252, true},
+	"ISO 2022 IR 6":   {charmap.Windows1252, true},
+	"ISO_IR 13":       {japanese.ShiftJIS, false},
+	"ISO 2022 IR 13":  {japanese.ShiftJIS, false},
+	"ISO_IR 100":      {charmap.Windows1252, true},
+	"ISO 2022 IR 100": {charmap.Windows1252, true},
+	"ISO_IR 101":      {charmap.ISO8859_2, true},
+	"ISO 2022 IR 101": {charmap.ISO8859_2, true},
+	"ISO_IR 109":      {charmap.ISO8859_3, true},
+	"ISO 2022 IR 109": {charmap.ISO8859_3, true},
+	"ISO_IR 110":      {charmap.ISO8859_4, true},
+	"ISO 2022 IR 110": {charmap.ISO8859_4, true},
+	"ISO_IR 126":      {charmap.ISO8859_7, true},
+	"ISO 2022 IR 126": {charmap.ISO8859_7, true},
+	"ISO_IR 127":      {charmap.ISO8859_6, true},
+	"ISO 2022 IR 127": {charmap.ISO8859_6, true},
+	"ISO_IR 138":      {charmap.ISO8859_8, true},
+	"ISO 2022 IR 138": {charmap.ISO8859_8, true},
+	"ISO_IR 144":      {charmap.ISO8859_5, true},
+	"ISO 2022 IR 144": {charmap.ISO8859_5, true},
+	"ISO_IR 148":      {charmap.Windows1254, true},
+	"ISO 2022 IR 148": {charmap.Windows1254, true},
+	"ISO 2022 IR 149": {korean.EUCKR, false},
+	"ISO 2022 IR 159": {japanese.ISO2022JP, false},
+	"ISO_IR 166":      {charmap.Windows874, true},
+	"ISO 2022 IR 166": {charmap.Windows874, true},
+	"ISO 2022 IR 87":  {japanese.ISO2022JP, false},
+	"ISO 2022 IR 58":  {simplifiedchinese.GBK, true},
+	"ISO_IR 192":      {unicode.UTF8, true},
+	"GB18030":         {simplifiedchinese.GB18030, true},
+	"GBK":             {simplifiedchinese.GBK, true},
+}
+
+func isASCII(data []byte) bool {
+	for _, b := range data {
+		if b >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// DecodeIdeographic decodes b using the Ideographic decoder (or treats b as
+// UTF-8 when Ideographic is nil). For ASCII-transparent encodings returned by
+// ParseSpecificCharacterSet, pure 7-bit ASCII inputs bypass the decoder.
+func (c CodingSystem) DecodeIdeographic(b []byte) (string, error) {
+	if len(b) == 0 || c.Ideographic == nil || (c.Ideographic == c.transparentIdeographic && isASCII(b)) {
+		return string(b), nil
+	}
+	decoded, err := c.Ideographic.Bytes(b)
+	if err != nil {
+		return "", err
+	}
+	return string(decoded), nil
 }
 
 // ParseSpecificCharacterSet converts DICOM character encoding names, such as
@@ -79,31 +120,48 @@ var htmlEncodingNames = map[string]string{
 // encoding. Cf. P3.2 D.6.2.
 // https://dicom.nema.org/medical/dicom/2016d/output/chtml/part02/sect_D.6.2.html
 func ParseSpecificCharacterSet(encodingNames []string) (CodingSystem, error) {
-	var decoders []*encoding.Decoder
-	for _, name := range encodingNames {
-		var c *encoding.Decoder
-		if htmlName, ok := htmlEncodingNames[name]; !ok {
+	var decoders [3]*encoding.Decoder
+	var transparent [3]bool
+	for i, name := range encodingNames {
+		spec, ok := dicomEncodings[name]
+		if !ok {
 			// TODO(saito) Support more encodings.
 			return CodingSystem{}, fmt.Errorf("ParseSpecificCharacterSet: Unknown character set '%s'. Assuming utf-8", name)
-		} else {
-			if htmlName != "" {
-				d, err := htmlindex.Get(htmlName)
-				if err != nil {
-					panic(fmt.Sprintf("Encoding name %s (for %s) not found", name, htmlName))
-				}
-				c = d.NewDecoder()
-			}
 		}
-		decoders = append(decoders, c)
+		if i < 3 {
+			decoders[i] = spec.enc.NewDecoder()
+			transparent[i] = spec.asciiTransparent
+		}
 	}
-	if len(decoders) == 0 {
-		return CodingSystem{nil, nil, nil}, nil
+	var cs CodingSystem
+	var transparentIdx int
+	switch len(encodingNames) {
+	case 0:
+		return cs, nil
+	case 1:
+		cs = CodingSystem{
+			Alphabetic:  decoders[0],
+			Ideographic: decoders[0],
+			Phonetic:    decoders[0],
+		}
+		transparentIdx = 0
+	case 2:
+		cs = CodingSystem{
+			Alphabetic:  decoders[0],
+			Ideographic: decoders[1],
+			Phonetic:    decoders[1],
+		}
+		transparentIdx = 1
+	default:
+		cs = CodingSystem{
+			Alphabetic:  decoders[0],
+			Ideographic: decoders[1],
+			Phonetic:    decoders[2],
+		}
+		transparentIdx = 1
 	}
-	if len(decoders) == 1 {
-		return CodingSystem{decoders[0], decoders[0], decoders[0]}, nil
+	if transparent[transparentIdx] {
+		cs.transparentIdeographic = cs.Ideographic
 	}
-	if len(decoders) == 2 {
-		return CodingSystem{decoders[0], decoders[1], decoders[1]}, nil
-	}
-	return CodingSystem{decoders[0], decoders[1], decoders[2]}, nil
+	return cs, nil
 }

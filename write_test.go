@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/suyashkumar/dicom/pkg/frame"
@@ -1188,48 +1189,67 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 				t.Fatalf("checkUint32VL(%d) succeeded, want error", bad)
 			}
 		}
+		if vl, err := checkScaledUint32VL(10, 4, "test"); err != nil || vl != 40 {
+			t.Fatalf("checkScaledUint32VL(10, 4) = (%d, %v), want (40, nil)", vl, err)
+		}
+		if _, err := checkScaledUint32VL(1<<30, 4, "test"); err == nil {
+			t.Fatalf("checkScaledUint32VL(1<<30, 4) succeeded, want error")
+		}
+		if uint64(math.MaxInt) > math.MaxUint32 {
+			if _, err := checkScaledUint32VL(math.MaxInt, 8, "test"); err == nil {
+				t.Fatalf("checkScaledUint32VL(MaxInt, 8) succeeded, want Mul64 overflow error")
+			}
+		}
 	})
 
-	errCases := []struct {
-		name    string
-		info    PixelDataInfo
-		wantErr error
-	}{
+	type errCase struct {
+		name          string
+		info          PixelDataInfo
+		wantErr       error
+		wantErrSubstr string
+	}
+	errCases := []errCase{
 		{
 			name: "short_uint8_slice",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 2, InternalCols: 2, InternalSamplesPerPixel: 1, RawData: []uint8{1, 2}}},
 			}},
+			wantErrSubstr: "expected at least",
 		},
 		{
 			name: "short_uint16_slice",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: 2, InternalCols: 2, InternalSamplesPerPixel: 1, RawData: []uint16{1, 2, 3}}},
 			}},
+			wantErrSubstr: "expected at least",
 		},
 		{
 			name: "short_uint32_slice",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint32]{InternalBitsPerSample: 32, InternalRows: 2, InternalCols: 2, InternalSamplesPerPixel: 2, RawData: []uint32{1, 2, 3}}},
 			}},
+			wantErrSubstr: "expected at least",
 		},
 		{
 			name: "wrong_slice_type_8bit",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 8, InternalRows: 1, InternalCols: 1, InternalSamplesPerPixel: 1, RawData: []uint16{1}}},
 			}},
+			wantErrSubstr: "can't assert RawDataSlice",
 		},
 		{
 			name: "wrong_slice_type_16bit",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 16, InternalRows: 1, InternalCols: 1, InternalSamplesPerPixel: 1, RawData: []uint8{1}}},
 			}},
+			wantErrSubstr: "can't assert RawDataSlice",
 		},
 		{
 			name: "wrong_slice_type_32bit",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 32, InternalRows: 1, InternalCols: 1, InternalSamplesPerPixel: 1, RawData: []uint16{1}}},
 			}},
+			wantErrSubstr: "can't assert RawDataSlice",
 		},
 		{
 			name: "unsupported_bits_per_sample",
@@ -1239,36 +1259,42 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 			wantErr: ErrorUnsupportedBitsPerSample,
 		},
 		{
-			name: "nil_frame",
-			info: PixelDataInfo{Frames: []*frame.Frame{nil}},
+			name:          "nil_frame",
+			info:          PixelDataInfo{Frames: []*frame.Frame{nil}},
+			wantErrSubstr: "nil NativeData",
 		},
 		{
-			name: "nil_native_data",
-			info: PixelDataInfo{Frames: []*frame.Frame{{Encapsulated: false, NativeData: nil}}},
+			name:          "nil_native_data",
+			info:          PixelDataInfo{Frames: []*frame.Frame{{Encapsulated: false, NativeData: nil}}},
+			wantErrSubstr: "nil NativeData",
 		},
 		{
 			name: "negative_rows",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: -1, InternalCols: 2, InternalSamplesPerPixel: 1}},
 			}},
+			wantErrSubstr: "invalid frame dimensions",
 		},
 		{
 			name: "negative_cols",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 2, InternalCols: -1, InternalSamplesPerPixel: 1}},
 			}},
+			wantErrSubstr: "invalid frame dimensions",
 		},
 		{
 			name: "negative_samples_per_pixel",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 2, InternalCols: 2, InternalSamplesPerPixel: -1}},
 			}},
+			wantErrSubstr: "invalid SamplesPerPixel",
 		},
 		{
 			name: "exceeds_uint32_VL",
 			info: PixelDataInfo{Frames: []*frame.Frame{
 				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 65536, InternalCols: 65536, InternalSamplesPerPixel: 1}},
 			}},
+			wantErrSubstr: "exceeds maximum uint32 VL",
 		},
 	}
 
@@ -1276,46 +1302,34 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 		pow32 := int(uint64(1) << 32)
 		pow31 := int(uint64(1) << 31)
 		errCases = append(errCases,
-			struct {
-				name    string
-				info    PixelDataInfo
-				wantErr error
-			}{
+			errCase{
 				name: "uint64_wraparound_rows_cols",
 				info: PixelDataInfo{Frames: []*frame.Frame{
 					{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: pow32, InternalCols: pow32, InternalSamplesPerPixel: 1}},
 				}},
+				wantErrSubstr: "frame pixel count overflow",
 			},
-			struct {
-				name    string
-				info    PixelDataInfo
-				wantErr error
-			}{
+			errCase{
 				name: "sample_count_overflow_spp",
 				info: PixelDataInfo{Frames: []*frame.Frame{
 					{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 2}},
 				}},
+				wantErrSubstr: "sample count overflow",
 			},
-			struct {
-				name    string
-				info    PixelDataInfo
-				wantErr error
-			}{
+			errCase{
 				name: "frame_bytes_mul64_overflow",
 				info: PixelDataInfo{Frames: []*frame.Frame{
 					{NativeData: &frame.NativeFrame[uint32]{InternalBitsPerSample: 32, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 1}},
 				}},
+				wantErrSubstr: "byte length overflow",
 			},
-			struct {
-				name    string
-				info    PixelDataInfo
-				wantErr error
-			}{
+			errCase{
 				name: "cumulative_rawBytes_add64_overflow",
 				info: PixelDataInfo{Frames: []*frame.Frame{
 					{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 1}},
 					{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 1}},
 				}},
+				wantErrSubstr: "native pixel data byte length overflow",
 			},
 		)
 	}
@@ -1334,6 +1348,9 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 			}
 			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got err=%v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("got err=%q, want substring %q", err.Error(), tc.wantErrSubstr)
 			}
 			if buf.Len() != 0 {
 				t.Fatalf("expected 0 bytes written on validation error, got %d bytes", buf.Len())
@@ -1556,7 +1573,11 @@ func TestWriteStrings_PaddingAndMultiValue(t *testing.T) {
 			if !bytes.Equal(buf.Bytes(), tc.want) {
 				t.Fatalf("got %q (%x), want %q (%x)", buf.Bytes(), buf.Bytes(), tc.want, tc.want)
 			}
-			if gotLen := stringsEncodedLen(tc.values); gotLen != len(tc.want) {
+			gotLen, err := stringsEncodedLen(tc.values)
+			if err != nil {
+				t.Fatalf("stringsEncodedLen failed: %v", err)
+			}
+			if int(gotLen) != len(tc.want) {
 				t.Fatalf("stringsEncodedLen = %d, want %d", gotLen, len(tc.want))
 			}
 		})

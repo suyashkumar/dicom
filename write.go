@@ -331,7 +331,10 @@ func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 
 	switch val := elem.Value.(type) {
 	case *stringsValue:
-		length := uint32(stringsEncodedLen(val.value))
+		length, err := stringsEncodedLen(val.value)
+		if err != nil {
+			return err
+		}
 		if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 			return err
 		}
@@ -343,14 +346,22 @@ func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 			if len(val.value)%2 != 0 {
 				return ErrorOWRequiresEvenVL
 			}
-			if err := encodeElementHeader(w, elem.Tag, vr, uint32(len(val.value))); err != nil {
+			length, err := checkUint32VL(uint64(len(val.value)), "bytes element")
+			if err != nil {
+				return err
+			}
+			if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 				return err
 			}
 			return w.WriteBytes(val.value)
 		case vrraw.OtherByte:
-			length := uint32(len(val.value))
-			if length%2 == 1 {
-				length++
+			rawLen := uint64(len(val.value))
+			if rawLen%2 == 1 {
+				rawLen++
+			}
+			length, err := checkUint32VL(rawLen, "bytes element")
+			if err != nil {
+				return err
 			}
 			if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 				return err
@@ -364,7 +375,11 @@ func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 		switch vr {
 		// TODO(suyashkumar): consider additional validation of VR=AT elements.
 		case vrraw.UnsignedShort, vrraw.SignedShort, vrraw.AttributeTag:
-			if err := encodeElementHeader(w, elem.Tag, vr, uint32(len(val.value)*2)); err != nil {
+			length, err := checkScaledUint32VL(len(val.value), 2, "ints element")
+			if err != nil {
+				return err
+			}
+			if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 				return err
 			}
 			for _, v := range val.value {
@@ -374,7 +389,11 @@ func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 			}
 			return nil
 		case vrraw.UnsignedLong, vrraw.SignedLong:
-			if err := encodeElementHeader(w, elem.Tag, vr, uint32(len(val.value)*4)); err != nil {
+			length, err := checkScaledUint32VL(len(val.value), 4, "ints element")
+			if err != nil {
+				return err
+			}
+			if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 				return err
 			}
 			for _, v := range val.value {
@@ -395,11 +414,15 @@ func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 		if elem.ValueLength == tag.VLUndefinedLength {
 			length = tag.VLUndefinedLength
 		} else {
+			var err error
 			switch vr {
 			case vrraw.FloatingPointSingle:
-				length = uint32(len(val.value) * 4)
+				length, err = checkScaledUint32VL(len(val.value), 4, "floats element")
 			case vrraw.FloatingPointDouble:
-				length = uint32(len(val.value) * 8)
+				length, err = checkScaledUint32VL(len(val.value), 8, "floats element")
+			}
+			if err != nil {
+				return err
 			}
 		}
 		if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
@@ -441,7 +464,11 @@ func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 		if err := writeSequence(subWriter, elem.Tag, val.value, vr, elem.ValueLength, opts); err != nil {
 			return err
 		}
-		if err := encodeElementHeader(w, elem.Tag, vr, uint32(valueData.Len())); err != nil {
+		length, err := checkUint32VL(uint64(valueData.Len()), "sequence element")
+		if err != nil {
+			return err
+		}
+		if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 			return err
 		}
 		return w.WriteBytes(valueData.Bytes())
@@ -459,7 +486,11 @@ func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 		if err := writeSequenceItem(subWriter, elem.Tag, val.elements, vr, elem.ValueLength, opts); err != nil {
 			return err
 		}
-		if err := encodeElementHeader(w, elem.Tag, vr, uint32(valueData.Len())); err != nil {
+		length, err := checkUint32VL(uint64(valueData.Len()), "sequence item")
+		if err != nil {
+			return err
+		}
+		if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 			return err
 		}
 		return w.WriteBytes(valueData.Bytes())
@@ -564,6 +595,14 @@ func checkUint32VL(n uint64, what string) (uint32, error) {
 	return uint32(n), nil
 }
 
+func checkScaledUint32VL(count int, elemSize uint64, what string) (uint32, error) {
+	hi, total := bits.Mul64(uint64(count), elemSize)
+	if hi != 0 {
+		return 0, fmt.Errorf("%s length exceeds maximum uint32 VL", what)
+	}
+	return checkUint32VL(total, what)
+}
+
 func writeRawItem(w *dicomio.Writer, data []byte) error {
 	length, err := checkUint32VL(uint64(len(data)), "encapsulated item")
 	if err != nil {
@@ -576,11 +615,7 @@ func writeRawItem(w *dicomio.Writer, data []byte) error {
 }
 
 func writeBasicOffsetTable(w *dicomio.Writer, offsets []uint32) error {
-	hi, botLen := bits.Mul64(uint64(len(offsets)), 4)
-	if hi != 0 {
-		return fmt.Errorf("basic offset table length exceeds maximum uint32 VL")
-	}
-	length, err := checkUint32VL(botLen, "basic offset table")
+	length, err := checkScaledUint32VL(len(offsets), 4, "basic offset table")
 	if err != nil {
 		return err
 	}
@@ -649,18 +684,26 @@ func encodeElementHeader(w *dicomio.Writer, t tag.Tag, vr string, vl uint32) err
 	}
 }
 
-func stringsEncodedLen(values []string) int {
+func stringsEncodedLen(values []string) (uint32, error) {
 	if len(values) == 0 {
-		return 0
+		return 0, nil
 	}
-	totalLen := len(values) - 1
+	totalLen := uint64(len(values) - 1)
 	for _, substr := range values {
-		totalLen += len(substr)
+		var carry uint64
+		totalLen, carry = bits.Add64(totalLen, uint64(len(substr)), 0)
+		if carry != 0 {
+			return 0, fmt.Errorf("string element length overflow")
+		}
 	}
 	if totalLen%2 == 1 {
-		totalLen++
+		var carry uint64
+		totalLen, carry = bits.Add64(totalLen, 1, 0)
+		if carry != 0 {
+			return 0, fmt.Errorf("string element length overflow")
+		}
 	}
-	return totalLen
+	return checkUint32VL(totalLen, "string element")
 }
 
 func writeStrings(w *dicomio.Writer, values []string, vr string) error {
@@ -746,11 +789,7 @@ func nativeFrameSlice[T uint8 | uint16 | uint32](f frame.INativeFrame, frameIdx,
 }
 
 func validateEncapsulatedPixelData(image *PixelDataInfo) error {
-	hi, botLen := bits.Mul64(uint64(len(image.Offsets)), 4)
-	if hi != 0 {
-		return fmt.Errorf("basic offset table length exceeds maximum uint32 VL")
-	}
-	if _, err := checkUint32VL(botLen, "basic offset table"); err != nil {
+	if _, err := checkScaledUint32VL(len(image.Offsets), 4, "basic offset table"); err != nil {
 		return err
 	}
 	for i, fr := range image.Frames {
@@ -792,6 +831,7 @@ func validateAndComputeNativePixelDataLength(image *PixelDataInfo) (uint32, bool
 		return 0, false, fmt.Errorf("frame pixel count overflow: rows=%d cols=%d", rows, cols)
 	}
 
+	// Pass 1: validate metadata, arithmetic overflow, and uint32 VL ceiling across all frames.
 	var rawBytes uint64
 	for frameIdx, fr := range image.Frames {
 		if fr == nil || fr.NativeData == nil {
@@ -806,7 +846,6 @@ func validateAndComputeNativePixelDataLength(image *PixelDataInfo) (uint32, bool
 		if hi != 0 || expectedSamples64 > math.MaxInt {
 			return 0, false, fmt.Errorf("native frame %d sample count overflow", frameIdx)
 		}
-		expectedSamples := int(expectedSamples64)
 
 		var bytesPerSample uint64
 		switch currFrameData.BitsPerSample() {
@@ -829,19 +868,6 @@ func validateAndComputeNativePixelDataLength(image *PixelDataInfo) (uint32, bool
 		if carry != 0 {
 			return 0, false, fmt.Errorf("native pixel data byte length overflow")
 		}
-
-		var err error
-		switch bytesPerSample {
-		case 1:
-			_, err = nativeFrameSlice[uint8](currFrameData, frameIdx, expectedSamples)
-		case 2:
-			_, err = nativeFrameSlice[uint16](currFrameData, frameIdx, expectedSamples)
-		case 4:
-			_, err = nativeFrameSlice[uint32](currFrameData, frameIdx, expectedSamples)
-		}
-		if err != nil {
-			return 0, false, err
-		}
 	}
 
 	// If the byte length is not even, 1 padding byte will be appended.
@@ -856,7 +882,28 @@ func validateAndComputeNativePixelDataLength(image *PixelDataInfo) (uint32, bool
 		}
 	}
 	vl, err := checkUint32VL(totalBytes, "native pixel data")
-	return vl, needsPad, err
+	if err != nil {
+		return 0, false, err
+	}
+
+	// Pass 2: verify each frame's concrete slice type and length.
+	for frameIdx, fr := range image.Frames {
+		currFrameData := fr.NativeData
+		expectedSamples := int(numPixels) * currFrameData.SamplesPerPixel()
+		switch currFrameData.BitsPerSample() {
+		case 8:
+			_, err = nativeFrameSlice[uint8](currFrameData, frameIdx, expectedSamples)
+		case 16:
+			_, err = nativeFrameSlice[uint16](currFrameData, frameIdx, expectedSamples)
+		case 32:
+			_, err = nativeFrameSlice[uint32](currFrameData, frameIdx, expectedSamples)
+		}
+		if err != nil {
+			return 0, false, err
+		}
+	}
+
+	return vl, needsPad, nil
 }
 
 func writeEncapsulatedPixelData(w *dicomio.Writer, image *PixelDataInfo) error {

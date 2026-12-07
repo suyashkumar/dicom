@@ -336,6 +336,20 @@ func serializeDataset(b *testing.B, ds dicom.Dataset) []byte {
 	return buf.Bytes()
 }
 
+func benchParseBytes(b *testing.B, data []byte) {
+	b.Helper()
+	var r bytes.Reader
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.Reset(data)
+		if _, err := dicom.Parse(&r, int64(len(data)), nil); err != nil {
+			b.Fatalf("dicom.Parse: %v", err)
+		}
+	}
+}
+
 func buildNativePixelDatasetBytes(b *testing.B, bitsAllocated int, transferSyntaxUID string, rows, cols int) []byte {
 	b.Helper()
 	numPixels := rows * cols
@@ -387,10 +401,10 @@ func buildNativePixelDatasetBytes(b *testing.B, bitsAllocated int, transferSynta
 		Elements: []*dicom.Element{
 			mustBenchElement(b, tag.TransferSyntaxUID, []string{transferSyntaxUID}),
 			mustBenchElement(b, tag.SamplesPerPixel, []int{1}),
+			mustBenchElement(b, tag.NumberOfFrames, []string{"1"}),
 			mustBenchElement(b, tag.Rows, []int{rows}),
 			mustBenchElement(b, tag.Columns, []int{cols}),
 			mustBenchElement(b, tag.BitsAllocated, []int{bitsAllocated}),
-			mustBenchElement(b, tag.NumberOfFrames, []string{"1"}),
 			mustBenchElement(b, tag.PixelData, pixelInfo),
 		},
 	}
@@ -428,19 +442,14 @@ func BenchmarkParseNativeBitDepths(b *testing.B) {
 				b.Fatalf("FindElementByTag(PixelData): %v", err)
 			}
 			info := dicom.MustGetPixelDataInfo(el.Value)
-			if len(info.Frames) != 1 || info.Frames[0].NativeData.BitsPerSample() != tc.bitsAllocated {
+			if len(info.Frames) != 1 || info.Frames[0].NativeData == nil {
 				b.Fatalf("unexpected parsed pixel data: frames=%d", len(info.Frames))
 			}
-
-			var r bytes.Reader
-			b.SetBytes(int64(len(data)))
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				r.Reset(data)
-				if _, err := dicom.Parse(&r, int64(len(data)), nil); err != nil {
-					b.Fatalf("dicom.Parse: %v", err)
-				}
+			if got := info.Frames[0].NativeData.BitsPerSample(); got != tc.bitsAllocated {
+				b.Fatalf("unexpected BitsPerSample: got %d, want %d", got, tc.bitsAllocated)
 			}
+
+			benchParseBytes(b, data)
 		})
 	}
 }
@@ -483,15 +492,7 @@ func BenchmarkParseOW(b *testing.B) {
 				b.Fatalf("unexpected OW length: got %d, want %d", got, len(owData))
 			}
 
-			var r bytes.Reader
-			b.SetBytes(int64(len(data)))
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				r.Reset(data)
-				if _, err := dicom.Parse(&r, int64(len(data)), nil); err != nil {
-					b.Fatalf("dicom.Parse: %v", err)
-				}
-			}
+			benchParseBytes(b, data)
 		})
 	}
 }
@@ -501,13 +502,13 @@ func buildCharsetDatasetBytes(b *testing.B, charsetName string, numItems int) []
 	items := make([][]*dicom.Element, numItems)
 	for i := 0; i < numItems; i++ {
 		items[i] = []*dicom.Element{
-			mustBenchElement(b, tag.PatientName, []string{fmt.Sprintf("DOE^JOHN^%03d", i)}),
-			mustBenchElement(b, tag.PatientID, []string{fmt.Sprintf("PAT-%06d", i)}),
+			mustBenchElement(b, tag.Manufacturer, []string{"ACME MEDICAL SYSTEMS"}),
+			mustBenchElement(b, tag.InstitutionName, []string{"GENERAL HOSPITAL RADIOLOGY DEPT"}),
+			mustBenchElement(b, tag.StationName, []string{"CTSCANNER01"}),
 			mustBenchElement(b, tag.StudyDescription, []string{"CT CHEST ABDOMEN PELVIS WITH CONTRAST"}),
 			mustBenchElement(b, tag.SeriesDescription, []string{"AXIAL 1.25MM SOFT TISSUE KERNEL"}),
-			mustBenchElement(b, tag.InstitutionName, []string{"GENERAL HOSPITAL RADIOLOGY DEPT"}),
-			mustBenchElement(b, tag.Manufacturer, []string{"ACME MEDICAL SYSTEMS"}),
-			mustBenchElement(b, tag.StationName, []string{"CTSCANNER01"}),
+			mustBenchElement(b, tag.PatientName, []string{fmt.Sprintf("DOE^JOHN^%03d", i)}),
+			mustBenchElement(b, tag.PatientID, []string{fmt.Sprintf("PAT-%06d", i)}),
 			mustBenchElement(b, tag.ProtocolName, []string{"ROUTINE CHEST PROTOCOL V2"}),
 		}
 	}
@@ -552,15 +553,7 @@ func BenchmarkParseMetadataHeavy(b *testing.B) {
 			b.Fatalf("unexpected FL count: got %d, want %d", got, len(floats))
 		}
 
-		var r bytes.Reader
-		b.SetBytes(int64(len(data)))
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			r.Reset(data)
-			if _, err := dicom.Parse(&r, int64(len(data)), nil); err != nil {
-				b.Fatalf("dicom.Parse: %v", err)
-			}
-		}
+		benchParseBytes(b, data)
 	})
 
 	charsetCases := []struct {
@@ -572,21 +565,23 @@ func BenchmarkParseMetadataHeavy(b *testing.B) {
 	}
 	for _, tc := range charsetCases {
 		b.Run(tc.name, func(b *testing.B) {
-			data := buildCharsetDatasetBytes(b, tc.charsetName, 25)
+			const numItems = 25
+			data := buildCharsetDatasetBytes(b, tc.charsetName, numItems)
 
-			if _, err := dicom.Parse(bytes.NewReader(data), int64(len(data)), nil); err != nil {
+			parsed, err := dicom.Parse(bytes.NewReader(data), int64(len(data)), nil)
+			if err != nil {
 				b.Fatalf("sanity dicom.Parse: %v", err)
 			}
-
-			var r bytes.Reader
-			b.SetBytes(int64(len(data)))
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				r.Reset(data)
-				if _, err := dicom.Parse(&r, int64(len(data)), nil); err != nil {
-					b.Fatalf("dicom.Parse: %v", err)
-				}
+			el, err := parsed.FindElementByTag(tag.RequestAttributesSequence)
+			if err != nil {
+				b.Fatalf("FindElementByTag(RequestAttributesSequence): %v", err)
 			}
+			seqItems, ok := el.Value.GetValue().([]*dicom.SequenceItemValue)
+			if !ok || len(seqItems) != numItems {
+				b.Fatalf("unexpected RequestAttributesSequence items: ok=%v len=%d, want %d", ok, len(seqItems), numItems)
+			}
+
+			benchParseBytes(b, data)
 		})
 	}
 }

@@ -6,10 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"io"
+	"math"
 	"os"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/suyashkumar/dicom/pkg/frame"
@@ -788,14 +787,14 @@ func TestWriteFloats(t *testing.T) {
 	// TODO: add additional cases
 	cases := []struct {
 		name         string
-		value        Value
+		value        []float64
 		vr           string
 		expectedData []byte
 		expectedErr  error
 	}{
 		{
 			name:  "float64s",
-			value: &floatsValue{value: []float64{20.1019, 21.212}},
+			value: []float64{20.1019, 21.212},
 			vr:    "FD",
 			// TODO: improve test expectation
 			expectedData: []byte{0x60, 0x76, 0x4f, 0x1e, 0x16, 0x1a, 0x34, 0x40, 0x83, 0xc0, 0xca, 0xa1, 0x45, 0x36, 0x35, 0x40},
@@ -1007,6 +1006,37 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return c.buf.Write(p)
 }
 
+func makeNativePixelDataset(tsUID string, rows, cols, bits, spp int, frames []*frame.Frame) Dataset {
+	return Dataset{Elements: []*Element{
+		mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.1.2"}),
+		mustNewElement(tag.MediaStorageSOPInstanceUID, []string{"1.2.3.4.5.6.7"}),
+		mustNewElement(tag.TransferSyntaxUID, []string{tsUID}),
+		mustNewElement(tag.Rows, []int{rows}),
+		mustNewElement(tag.Columns, []int{cols}),
+		mustNewElement(tag.BitsAllocated, []int{bits}),
+		mustNewElement(tag.NumberOfFrames, []string{fmt.Sprintf("%d", len(frames))}),
+		mustNewElement(tag.SamplesPerPixel, []int{spp}),
+		mustNewElement(tag.PixelData, PixelDataInfo{Frames: frames}),
+	}}
+}
+
+func roundTripPixelData(t *testing.T, ds Dataset) *Element {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := Write(&buf, ds); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	got, err := ParseUntilEOF(&buf, nil)
+	if err != nil {
+		t.Fatalf("ParseUntilEOF failed: %v", err)
+	}
+	pdElem, err := got.FindElementByTag(tag.PixelData)
+	if err != nil {
+		t.Fatalf("FindElementByTag(PixelData) failed: %v", err)
+	}
+	return pdElem
+}
+
 func TestWriteNativePixelData_RoundTripAndChunking(t *testing.T) {
 	transferSyntaxes := []struct {
 		name string
@@ -1020,35 +1050,12 @@ func TestWriteNativePixelData_RoundTripAndChunking(t *testing.T) {
 	for _, ts := range transferSyntaxes {
 		t.Run(ts.name+"/8bit_multiframe_multisample_odd_padding", func(t *testing.T) {
 			// 3 frames * 1x3 pixels * 1 sample = 9 bytes (odd -> padded to 10 bytes)
-			ds := Dataset{Elements: []*Element{
-				mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.1.2"}),
-				mustNewElement(tag.MediaStorageSOPInstanceUID, []string{"1.2.3.4.5.6.7"}),
-				mustNewElement(tag.TransferSyntaxUID, []string{ts.uid}),
-				mustNewElement(tag.Rows, []int{1}),
-				mustNewElement(tag.Columns, []int{3}),
-				mustNewElement(tag.BitsAllocated, []int{8}),
-				mustNewElement(tag.NumberOfFrames, []string{"3"}),
-				mustNewElement(tag.SamplesPerPixel, []int{1}),
-				mustNewElement(tag.PixelData, PixelDataInfo{
-					Frames: []*frame.Frame{
-						{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 1, InternalCols: 3, InternalSamplesPerPixel: 1, RawData: []uint8{10, 20, 30}}},
-						{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 1, InternalCols: 3, InternalSamplesPerPixel: 1, RawData: []uint8{40, 50, 60}}},
-						{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 1, InternalCols: 3, InternalSamplesPerPixel: 1, RawData: []uint8{70, 80, 90}}},
-					},
-				}),
-			}}
-			var buf bytes.Buffer
-			if err := Write(&buf, ds); err != nil {
-				t.Fatalf("Write failed: %v", err)
-			}
-			got, err := ParseUntilEOF(&buf, nil)
-			if err != nil {
-				t.Fatalf("ParseUntilEOF failed: %v", err)
-			}
-			pdElem, err := got.FindElementByTag(tag.PixelData)
-			if err != nil {
-				t.Fatalf("FindElementByTag(PixelData) failed: %v", err)
-			}
+			ds := makeNativePixelDataset(ts.uid, 1, 3, 8, 1, []*frame.Frame{
+				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 1, InternalCols: 3, InternalSamplesPerPixel: 1, RawData: []uint8{10, 20, 30}}},
+				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 1, InternalCols: 3, InternalSamplesPerPixel: 1, RawData: []uint8{40, 50, 60}}},
+				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 1, InternalCols: 3, InternalSamplesPerPixel: 1, RawData: []uint8{70, 80, 90}}},
+			})
+			pdElem := roundTripPixelData(t, ds)
 			if pdElem.ValueLength != 10 {
 				t.Errorf("PixelData ValueLength = %d, want 10 (9 + 1 pad)", pdElem.ValueLength)
 			}
@@ -1062,50 +1069,24 @@ func TestWriteNativePixelData_RoundTripAndChunking(t *testing.T) {
 		t.Run(ts.name+"/16bit_large_chunked_multisample", func(t *testing.T) {
 			// 2 frames * 128x128 * 3 spp * 2 bytes = 196,608 bytes (spans multiple 32KB chunks)
 			rows, cols, spp := 128, 128, 3
-			frameSamples := rows * cols * spp
-			f1 := make([]uint16, frameSamples)
-			f2 := make([]uint16, frameSamples)
+			f1 := make([]uint16, rows*cols*spp)
+			f2 := make([]uint16, rows*cols*spp)
 			for i := range f1 {
 				f1[i] = uint16((i*37 + 13) & 0xffff)
 				f2[i] = uint16((i*53 + 7) & 0xffff)
 			}
-			ds := Dataset{Elements: []*Element{
-				mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.1.2"}),
-				mustNewElement(tag.MediaStorageSOPInstanceUID, []string{"1.2.3.4.5.6.7"}),
-				mustNewElement(tag.TransferSyntaxUID, []string{ts.uid}),
-				mustNewElement(tag.Rows, []int{rows}),
-				mustNewElement(tag.Columns, []int{cols}),
-				mustNewElement(tag.BitsAllocated, []int{16}),
-				mustNewElement(tag.NumberOfFrames, []string{"2"}),
-				mustNewElement(tag.SamplesPerPixel, []int{spp}),
-				mustNewElement(tag.PixelData, PixelDataInfo{
-					Frames: []*frame.Frame{
-						{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: rows, InternalCols: cols, InternalSamplesPerPixel: spp, RawData: f1}},
-						{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: rows, InternalCols: cols, InternalSamplesPerPixel: spp, RawData: f2}},
-					},
-				}),
-			}}
-			var buf bytes.Buffer
-			if err := Write(&buf, ds); err != nil {
-				t.Fatalf("Write failed: %v", err)
-			}
-			got, err := ParseUntilEOF(&buf, nil)
-			if err != nil {
-				t.Fatalf("ParseUntilEOF failed: %v", err)
-			}
-			pdElem, err := got.FindElementByTag(tag.PixelData)
-			if err != nil {
-				t.Fatalf("FindElementByTag(PixelData) failed: %v", err)
-			}
+			ds := makeNativePixelDataset(ts.uid, rows, cols, 16, spp, []*frame.Frame{
+				{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: rows, InternalCols: cols, InternalSamplesPerPixel: spp, RawData: f1}},
+				{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: rows, InternalCols: cols, InternalSamplesPerPixel: spp, RawData: f2}},
+			})
+			pdElem := roundTripPixelData(t, ds)
 			wantPD := MustGetPixelDataInfo(ds.Elements[len(ds.Elements)-1].Value)
 			gotPD := MustGetPixelDataInfo(pdElem.Value)
 			if len(gotPD.Frames) != len(wantPD.Frames) {
 				t.Fatalf("got %d frames, want %d", len(gotPD.Frames), len(wantPD.Frames))
 			}
 			for i := range wantPD.Frames {
-				wantRaw := wantPD.Frames[i].NativeData.RawDataSlice().([]uint16)
-				gotRaw := gotPD.Frames[i].NativeData.RawDataSlice().([]uint16)
-				if !slices.Equal(wantRaw, gotRaw) {
+				if !slices.Equal(wantPD.Frames[i].NativeData.RawDataSlice().([]uint16), gotPD.Frames[i].NativeData.RawDataSlice().([]uint16)) {
 					t.Fatalf("frame %d pixel data mismatch", i)
 				}
 			}
@@ -1118,42 +1099,17 @@ func TestWriteNativePixelData_RoundTripAndChunking(t *testing.T) {
 			for i := range f1 {
 				f1[i] = uint32(i)*0x01020304 + 0x11223344
 			}
-			ds := Dataset{Elements: []*Element{
-				mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.1.2"}),
-				mustNewElement(tag.MediaStorageSOPInstanceUID, []string{"1.2.3.4.5.6.7"}),
-				mustNewElement(tag.TransferSyntaxUID, []string{ts.uid}),
-				mustNewElement(tag.Rows, []int{rows}),
-				mustNewElement(tag.Columns, []int{cols}),
-				mustNewElement(tag.BitsAllocated, []int{32}),
-				mustNewElement(tag.NumberOfFrames, []string{"1"}),
-				mustNewElement(tag.SamplesPerPixel, []int{spp}),
-				mustNewElement(tag.PixelData, PixelDataInfo{
-					Frames: []*frame.Frame{
-						{NativeData: &frame.NativeFrame[uint32]{InternalBitsPerSample: 32, InternalRows: rows, InternalCols: cols, InternalSamplesPerPixel: spp, RawData: f1}},
-					},
-				}),
-			}}
-			var buf bytes.Buffer
-			if err := Write(&buf, ds); err != nil {
-				t.Fatalf("Write failed: %v", err)
-			}
-			got, err := ParseUntilEOF(&buf, nil)
-			if err != nil {
-				t.Fatalf("ParseUntilEOF failed: %v", err)
-			}
-			pdElem, err := got.FindElementByTag(tag.PixelData)
-			if err != nil {
-				t.Fatalf("FindElementByTag(PixelData) failed: %v", err)
-			}
+			ds := makeNativePixelDataset(ts.uid, rows, cols, 32, spp, []*frame.Frame{
+				{NativeData: &frame.NativeFrame[uint32]{InternalBitsPerSample: 32, InternalRows: rows, InternalCols: cols, InternalSamplesPerPixel: spp, RawData: f1}},
+			})
+			pdElem := roundTripPixelData(t, ds)
 			wantPD := MustGetPixelDataInfo(ds.Elements[len(ds.Elements)-1].Value)
 			gotPD := MustGetPixelDataInfo(pdElem.Value)
 			if len(gotPD.Frames) != len(wantPD.Frames) {
 				t.Fatalf("got %d frames, want %d", len(gotPD.Frames), len(wantPD.Frames))
 			}
 			for i := range wantPD.Frames {
-				wantRaw := wantPD.Frames[i].NativeData.RawDataSlice().([]uint32)
-				gotRaw := gotPD.Frames[i].NativeData.RawDataSlice().([]uint32)
-				if !slices.Equal(wantRaw, gotRaw) {
+				if !slices.Equal(wantPD.Frames[i].NativeData.RawDataSlice().([]uint32), gotPD.Frames[i].NativeData.RawDataSlice().([]uint32)) {
 					t.Fatalf("frame %d pixel data mismatch", i)
 				}
 			}
@@ -1205,7 +1161,7 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 
 	t.Run("unprocessed_write_error_propagated", func(t *testing.T) {
 		sentinel := errors.New("disk full")
-		cw := &countingWriter{failAfter: 1, failErr: sentinel} // allow header, fail on payload
+		cw := &countingWriter{failAfter: 5, failErr: sentinel} // allow header, fail on payload
 		w, err := NewWriter(cw)
 		if err != nil {
 			t.Fatalf("NewWriter failed: %v", err)
@@ -1217,6 +1173,20 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 		})
 		if err := w.WriteElement(elem); !errors.Is(err, sentinel) {
 			t.Fatalf("got err=%v, want %v", err, sentinel)
+		}
+	})
+
+	t.Run("checkUint32VL_boundaries", func(t *testing.T) {
+		if vl, err := checkUint32VL(0, "test"); err != nil || vl != 0 {
+			t.Fatalf("checkUint32VL(0) = (%d, %v), want (0, nil)", vl, err)
+		}
+		if vl, err := checkUint32VL(uint64(tag.VLUndefinedLength)-1, "test"); err != nil || vl != tag.VLUndefinedLength-1 {
+			t.Fatalf("checkUint32VL(max valid) = (%d, %v)", vl, err)
+		}
+		for _, bad := range []uint64{uint64(tag.VLUndefinedLength), 1 << 32, math.MaxUint64} {
+			if _, err := checkUint32VL(bad, "test"); err == nil {
+				t.Fatalf("checkUint32VL(%d) succeeded, want error", bad)
+			}
 		}
 	})
 
@@ -1276,6 +1246,78 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 			name: "nil_native_data",
 			info: PixelDataInfo{Frames: []*frame.Frame{{Encapsulated: false, NativeData: nil}}},
 		},
+		{
+			name: "negative_rows",
+			info: PixelDataInfo{Frames: []*frame.Frame{
+				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: -1, InternalCols: 2, InternalSamplesPerPixel: 1}},
+			}},
+		},
+		{
+			name: "negative_cols",
+			info: PixelDataInfo{Frames: []*frame.Frame{
+				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 2, InternalCols: -1, InternalSamplesPerPixel: 1}},
+			}},
+		},
+		{
+			name: "negative_samples_per_pixel",
+			info: PixelDataInfo{Frames: []*frame.Frame{
+				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 2, InternalCols: 2, InternalSamplesPerPixel: -1}},
+			}},
+		},
+		{
+			name: "exceeds_uint32_VL",
+			info: PixelDataInfo{Frames: []*frame.Frame{
+				{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: 65536, InternalCols: 65536, InternalSamplesPerPixel: 1}},
+			}},
+		},
+	}
+
+	if uint64(math.MaxInt) > math.MaxUint32 {
+		pow32 := int(uint64(1) << 32)
+		pow31 := int(uint64(1) << 31)
+		errCases = append(errCases,
+			struct {
+				name    string
+				info    PixelDataInfo
+				wantErr error
+			}{
+				name: "uint64_wraparound_rows_cols",
+				info: PixelDataInfo{Frames: []*frame.Frame{
+					{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: pow32, InternalCols: pow32, InternalSamplesPerPixel: 1}},
+				}},
+			},
+			struct {
+				name    string
+				info    PixelDataInfo
+				wantErr error
+			}{
+				name: "sample_count_overflow_spp",
+				info: PixelDataInfo{Frames: []*frame.Frame{
+					{NativeData: &frame.NativeFrame[uint8]{InternalBitsPerSample: 8, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 2}},
+				}},
+			},
+			struct {
+				name    string
+				info    PixelDataInfo
+				wantErr error
+			}{
+				name: "frame_bytes_mul64_overflow",
+				info: PixelDataInfo{Frames: []*frame.Frame{
+					{NativeData: &frame.NativeFrame[uint32]{InternalBitsPerSample: 32, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 1}},
+				}},
+			},
+			struct {
+				name    string
+				info    PixelDataInfo
+				wantErr error
+			}{
+				name: "cumulative_rawBytes_add64_overflow",
+				info: PixelDataInfo{Frames: []*frame.Frame{
+					{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 1}},
+					{NativeData: &frame.NativeFrame[uint16]{InternalBitsPerSample: 16, InternalRows: pow31, InternalCols: pow31, InternalSamplesPerPixel: 1}},
+				}},
+			},
+		)
 	}
 
 	for _, tc := range errCases {
@@ -1485,7 +1527,7 @@ func TestWriteStrings_PaddingAndMultiValue(t *testing.T) {
 			want:   []byte("1.0\\2.0\\3.0 "),
 		},
 		{
-			name:   "multi_value_even_CS_no_pad",
+			name:   "multi_value_odd_CS_space_pad",
 			values: []string{"ORIG", "PRIM"},
 			vr:     vrraw.CodeString,
 			want:   []byte("ORIG\\PRIM "), // 4+1+4 = 9 -> padded to 10
@@ -1573,6 +1615,19 @@ func TestWriteBufferingAndFlush(t *testing.T) {
 		}
 	})
 
+	t.Run("Write_does_not_flush_partial_bytes_on_error", func(t *testing.T) {
+		badDS := Dataset{Elements: append(slices.Clone(ds.Elements),
+			mustNewElement(tag.RedPaletteColorLookupTableData, []byte{0x01, 0x02, 0x03}), // odd OW fails mid-dataset
+		)}
+		cw := &countingWriter{}
+		if err := Write(cw, badDS); !errors.Is(err, ErrorOWRequiresEvenVL) {
+			t.Fatalf("got err=%v, want %v", err, ErrorOWRequiresEvenVL)
+		}
+		if cw.writeCnt != 0 || cw.buf.Len() != 0 {
+			t.Fatalf("expected 0 writes / 0 bytes flushed on error, got %d writes / %d bytes", cw.writeCnt, cw.buf.Len())
+		}
+	})
+
 	t.Run("Write_propagates_flush_error", func(t *testing.T) {
 		sentinel := errors.New("flush failed")
 		fw := &alwaysFailWriter{err: sentinel}
@@ -1605,43 +1660,6 @@ func (a *alwaysFailWriter) Write([]byte) (int, error) {
 	return 0, a.err
 }
 
-func TestEncodeElementHeader_SingleWriteCall(t *testing.T) {
-	cases := []struct {
-		name     string
-		bo       binary.ByteOrder
-		implicit bool
-		tg       tag.Tag
-		vr       string
-		vl       uint32
-		wantLen  int
-	}{
-		{"implicit_LE", binary.LittleEndian, true, tag.Rows, vrraw.UnsignedShort, 2, 8},
-		{"implicit_BE", binary.BigEndian, true, tag.Rows, vrraw.UnsignedShort, 2, 8},
-		{"explicit_short_LE", binary.LittleEndian, false, tag.Rows, vrraw.UnsignedShort, 2, 8},
-		{"explicit_short_BE", binary.BigEndian, false, tag.Rows, vrraw.UnsignedShort, 2, 8},
-		{"explicit_long_LE", binary.LittleEndian, false, tag.PixelData, vrraw.OtherWord, 1024, 12},
-		{"explicit_long_BE", binary.BigEndian, false, tag.PixelData, vrraw.OtherWord, 1024, 12},
-		{"explicit_sequence_LE", binary.LittleEndian, false, tag.AddOtherSequence, vrraw.Sequence, 0, 12},
-		{"seq_item_delim", binary.LittleEndian, false, tag.ItemDelimitationItem, "", 0, 8},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cw := &countingWriter{}
-			w := dicomio.NewWriter(cw, tc.bo, tc.implicit)
-			if err := encodeElementHeader(w, tc.tg, tc.vr, tc.vl); err != nil {
-				t.Fatalf("encodeElementHeader failed: %v", err)
-			}
-			if cw.writeCnt != 1 {
-				t.Errorf("expected 1 Write call for packed header, got %d", cw.writeCnt)
-			}
-			if cw.buf.Len() != tc.wantLen {
-				t.Errorf("got %d bytes, want %d", cw.buf.Len(), tc.wantLen)
-			}
-		})
-	}
-}
-
 func TestWriteTestdataRoundTrip(t *testing.T) {
 	files := []struct {
 		path      string
@@ -1649,6 +1667,7 @@ func TestWriteTestdataRoundTrip(t *testing.T) {
 		parseOpts []ParseOption
 	}{
 		{path: "testdata/1.dcm", opts: []WriteOption{SkipVRVerification()}},
+		// SkipProcessingPixelDataValue intentionally exercises the IntentionallyUnprocessed write path.
 		{path: "testdata/4.dcm", parseOpts: []ParseOption{SkipProcessingPixelDataValue()}},
 		{path: "testdata/5.dcm"},
 	}
@@ -1693,96 +1712,4 @@ func TestWriteTestdataRoundTrip(t *testing.T) {
 			}
 		})
 	}
-}
-
-func BenchmarkWrite(b *testing.B) {
-	fileCases := []struct {
-		name string
-		path string
-		opts []WriteOption
-	}{
-		{name: "1.dcm", path: "testdata/1.dcm", opts: []WriteOption{SkipVRVerification()}},
-		{name: "4.dcm", path: "testdata/4.dcm"},
-		{name: "5.dcm", path: "testdata/5.dcm"},
-	}
-
-	for _, tc := range fileCases {
-		ds, err := ParseFile(tc.path, nil)
-		if err != nil {
-			b.Fatalf("ParseFile(%s) failed: %v", tc.path, err)
-		}
-		var sizeBuf bytes.Buffer
-		if err := Write(&sizeBuf, ds, tc.opts...); err != nil {
-			b.Fatalf("Write(%s) warmup failed: %v", tc.path, err)
-		}
-		totalBytes := int64(sizeBuf.Len())
-
-		b.Run(tc.name+"/Discard", func(b *testing.B) {
-			b.SetBytes(totalBytes)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				if err := Write(io.Discard, ds, tc.opts...); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-
-		b.Run(tc.name+"/File", func(b *testing.B) {
-			f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-			if err != nil {
-				b.Skipf("unable to open %s: %v", os.DevNull, err)
-			}
-			defer f.Close()
-			b.SetBytes(totalBytes)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				if err := Write(f, ds, tc.opts...); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-
-	b.Run("OW_1MB", func(b *testing.B) {
-		payload := make([]byte, 1024*1024)
-		for i := range payload {
-			payload[i] = byte(i)
-		}
-		ds := Dataset{Elements: []*Element{
-			mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.1.2"}),
-			mustNewElement(tag.MediaStorageSOPInstanceUID, []string{"1.2.3.4.5.6.7"}),
-			mustNewElement(tag.TransferSyntaxUID, []string{uid.ExplicitVRLittleEndian}),
-			mustNewElement(tag.RedPaletteColorLookupTableData, payload),
-		}}
-		b.SetBytes(int64(len(payload)))
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			if err := Write(io.Discard, ds); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-
-	b.Run("Strings_1000", func(b *testing.B) {
-		vals := make([]string, 1000)
-		for i := range vals {
-			vals[i] = strings.Repeat("1", 4) + ".25"
-		}
-		ds := Dataset{Elements: []*Element{
-			mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.1.2"}),
-			mustNewElement(tag.MediaStorageSOPInstanceUID, []string{"1.2.3.4.5.6.7"}),
-			mustNewElement(tag.TransferSyntaxUID, []string{uid.ExplicitVRLittleEndian}),
-			mustNewElement(tag.ImagePositionPatient, vals),
-		}}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			if err := Write(io.Discard, ds); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
 }

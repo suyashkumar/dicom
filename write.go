@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -51,9 +52,8 @@ var (
 
 // Writer is a struct that allows element-by element writing to a DICOM writer.
 type Writer struct {
-	writer    *dicomio.Writer
-	optSet    *writeOptSet
-	headerBuf [12]byte
+	writer *dicomio.Writer
+	optSet *writeOptSet
 }
 
 // NewWriter returns a new Writer, that points to the provided io.Writer.
@@ -84,7 +84,7 @@ func (w *Writer) writeDataset(ds Dataset) error {
 		}
 	}
 
-	err := writeFileHeader(w.writer, &w.headerBuf, &ds, metaElems, *w.optSet)
+	err := writeFileHeader(w.writer, &ds, metaElems, *w.optSet)
 	if err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func (w *Writer) writeDataset(ds Dataset) error {
 
 	for _, elem := range ds.Elements {
 		if elem.Tag.Group != tag.MetadataGroup {
-			err = writeElement(w.writer, &w.headerBuf, elem, *w.optSet)
+			err = writeElement(w.writer, elem, *w.optSet)
 			if err != nil {
 				return err
 			}
@@ -118,7 +118,7 @@ func (w *Writer) writeDataset(ds Dataset) error {
 
 // WriteElement writes a single DICOM element to a Writer.
 func (w *Writer) WriteElement(e *Element) error {
-	return writeElement(w.writer, &w.headerBuf, e, *w.optSet)
+	return writeElement(w.writer, e, *w.optSet)
 }
 
 // Write will write the input DICOM dataset to the provided io.Writer as a complete DICOM (including any header
@@ -143,10 +143,8 @@ func Write(out io.Writer, ds Dataset, opts ...WriteOption) error {
 		return err
 	}
 	err = w.writeDataset(ds)
-	if bw != nil {
-		if flushErr := bw.Flush(); err == nil {
-			err = flushErr
-		}
+	if bw != nil && err == nil {
+		err = bw.Flush()
 	}
 	return err
 }
@@ -233,7 +231,7 @@ func toWriteOptSet(opts ...WriteOption) *writeOptSet {
 	return optSet
 }
 
-func writeFileHeader(w *dicomio.Writer, hdrBuf *[12]byte, ds *Dataset, metaElems []*Element, opts writeOptSet) error {
+func writeFileHeader(w *dicomio.Writer, ds *Dataset, metaElems []*Element, opts writeOptSet) error {
 	// File headers are always written in littleEndian explicit
 	w.SetTransferSyntax(binary.LittleEndian, false)
 
@@ -242,30 +240,30 @@ func writeFileHeader(w *dicomio.Writer, hdrBuf *[12]byte, ds *Dataset, metaElems
 	tagsUsed := make(map[tag.Tag]bool)
 	tagsUsed[tag.FileMetaInformationGroupLength] = true
 
-	err := writeMetaElem(subWriter, hdrBuf, tag.FileMetaInformationVersion, ds, &tagsUsed, opts)
+	err := writeMetaElem(subWriter, tag.FileMetaInformationVersion, ds, &tagsUsed, opts)
 	if err != nil && !errors.Is(err, ErrorElementNotFound) {
 		return err
 	}
-	err = writeMetaElem(subWriter, hdrBuf, tag.MediaStorageSOPClassUID, ds, &tagsUsed, opts)
+	err = writeMetaElem(subWriter, tag.MediaStorageSOPClassUID, ds, &tagsUsed, opts)
 	if err != nil && !errors.Is(err, ErrorElementNotFound) {
 		return err
 	}
-	err = writeMetaElem(subWriter, hdrBuf, tag.MediaStorageSOPInstanceUID, ds, &tagsUsed, opts)
+	err = writeMetaElem(subWriter, tag.MediaStorageSOPInstanceUID, ds, &tagsUsed, opts)
 	if err != nil && !errors.Is(err, ErrorElementNotFound) {
 		return err
 	}
 
 	if !opts.skipWritingTransferSyntaxForTests {
-		err = writeMetaElem(subWriter, hdrBuf, tag.TransferSyntaxUID, ds, &tagsUsed, opts)
+		err = writeMetaElem(subWriter, tag.TransferSyntaxUID, ds, &tagsUsed, opts)
 
 		if errors.Is(err, ErrorElementNotFound) && opts.defaultMissingTransferSyntax {
 			// Write the default transfer syntax
-			if err = writeElement(subWriter, hdrBuf, mustNewElement(tag.TransferSyntaxUID, []string{uid.ImplicitVRLittleEndian}), opts); err != nil {
+			if err = writeElement(subWriter, mustNewElement(tag.TransferSyntaxUID, []string{uid.ImplicitVRLittleEndian}), opts); err != nil {
 				return err
 			}
 		} else if errors.Is(err, ErrorElementNotFound) && opts.overrideMissingTransferSyntaxUID != "" {
 			// Write the override transfer syntax
-			if err = writeElement(subWriter, hdrBuf, mustNewElement(tag.TransferSyntaxUID, []string{opts.overrideMissingTransferSyntaxUID}), opts); err != nil {
+			if err = writeElement(subWriter, mustNewElement(tag.TransferSyntaxUID, []string{opts.overrideMissingTransferSyntaxUID}), opts); err != nil {
 				return err
 			}
 		} else if err != nil {
@@ -277,7 +275,7 @@ func writeFileHeader(w *dicomio.Writer, hdrBuf *[12]byte, ds *Dataset, metaElems
 	for _, elem := range metaElems {
 		if elem.Tag.Group == tag.MetadataGroup {
 			if _, ok := tagsUsed[elem.Tag]; !ok {
-				err = writeElement(subWriter, hdrBuf, elem, opts)
+				err = writeElement(subWriter, elem, opts)
 				if err != nil {
 					return err
 				}
@@ -296,7 +294,7 @@ func writeFileHeader(w *dicomio.Writer, hdrBuf *[12]byte, ds *Dataset, metaElems
 		return err
 	}
 
-	err = writeElement(w, hdrBuf, lengthElem, opts)
+	err = writeElement(w, lengthElem, opts)
 	if err != nil {
 		return err
 	}
@@ -308,57 +306,7 @@ func writeFileHeader(w *dicomio.Writer, hdrBuf *[12]byte, ds *Dataset, metaElems
 	return nil
 }
 
-func getStrings(v Value) []string {
-	if sv, ok := v.(*stringsValue); ok {
-		return sv.value
-	}
-	return MustGetStrings(v)
-}
-
-func getBytes(v Value) []byte {
-	if bv, ok := v.(*bytesValue); ok {
-		return bv.value
-	}
-	return MustGetBytes(v)
-}
-
-func getInts(v Value) []int {
-	if iv, ok := v.(*intsValue); ok {
-		return iv.value
-	}
-	return MustGetInts(v)
-}
-
-func getFloats(v Value) []float64 {
-	if fv, ok := v.(*floatsValue); ok {
-		return fv.value
-	}
-	return MustGetFloats(v)
-}
-
-func getPixelDataInfoPtr(v Value) *PixelDataInfo {
-	if pv, ok := v.(*pixelDataValue); ok {
-		return &pv.PixelDataInfo
-	}
-	info := MustGetPixelDataInfo(v)
-	return &info
-}
-
-func getSequences(v Value) []*SequenceItemValue {
-	if sv, ok := v.(*sequencesValue); ok {
-		return sv.value
-	}
-	return v.GetValue().([]*SequenceItemValue)
-}
-
-func getSequenceItem(v Value) []*Element {
-	if sv, ok := v.(*SequenceItemValue); ok {
-		return sv.elements
-	}
-	return v.GetValue().([]*Element)
-}
-
-func writeElement(w *dicomio.Writer, hdrBuf *[12]byte, elem *Element, opts writeOptSet) error {
+func writeElement(w *dicomio.Writer, elem *Element, opts writeOptSet) error {
 	vr, err := verifyVROrDefault(elem.Tag, elem.RawValueRepresentation, opts)
 	if err != nil {
 		return err
@@ -371,136 +319,147 @@ func writeElement(w *dicomio.Writer, hdrBuf *[12]byte, elem *Element, opts write
 	}
 
 	if elem.Value == nil {
-		return encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, elem.ValueLength)
+		return encodeElementHeader(w, elem.Tag, vr, elem.ValueLength)
 	}
 
-	valueType := elem.Value.ValueType()
-	if elem.ValueLength == tag.VLUndefinedLength && valueType <= 2 { // strings, bytes or ints
-		return fmt.Errorf("encoding undefined-length element not yet supported: %v", elem.Tag)
+	if elem.ValueLength == tag.VLUndefinedLength {
+		switch elem.Value.(type) {
+		case *stringsValue, *bytesValue, *intsValue:
+			return fmt.Errorf("encoding undefined-length element not yet supported: %v", elem.Tag)
+		}
 	}
 
-	switch valueType {
-	case Strings:
-		values := getStrings(elem.Value)
-		length := uint32(stringsEncodedLen(values))
-		if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, length); err != nil {
+	switch val := elem.Value.(type) {
+	case *stringsValue:
+		length := uint32(stringsEncodedLen(val.value))
+		if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 			return err
 		}
-		return writeStrings(w, values, vr)
+		return writeStrings(w, val.value, vr)
 
-	case Bytes:
-		values := getBytes(elem.Value)
-		var length uint32
+	case *bytesValue:
 		switch vr {
 		case vrraw.OtherWord, vrraw.Unknown:
-			if len(values)%2 != 0 {
+			if len(val.value)%2 != 0 {
 				return ErrorOWRequiresEvenVL
 			}
-			length = uint32(len(values))
+			if err := encodeElementHeader(w, elem.Tag, vr, uint32(len(val.value))); err != nil {
+				return err
+			}
+			return w.WriteBytes(val.value)
 		case vrraw.OtherByte:
-			length = uint32(len(values))
+			length := uint32(len(val.value))
 			if length%2 == 1 {
 				length++
 			}
+			if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
+				return err
+			}
+			return writeOtherByteString(w, val.value)
 		default:
 			return ErrorMismatchValueTypeAndVR
 		}
-		if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, length); err != nil {
-			return err
-		}
-		return writeBytes(w, values, vr)
 
-	case Ints:
-		values := getInts(elem.Value)
-		var length uint32
+	case *intsValue:
 		switch vr {
+		// TODO(suyashkumar): consider additional validation of VR=AT elements.
 		case vrraw.UnsignedShort, vrraw.SignedShort, vrraw.AttributeTag:
-			length = uint32(len(values) * 2)
+			if err := encodeElementHeader(w, elem.Tag, vr, uint32(len(val.value)*2)); err != nil {
+				return err
+			}
+			for _, v := range val.value {
+				if err := w.WriteUInt16(uint16(v)); err != nil {
+					return err
+				}
+			}
+			return nil
 		case vrraw.UnsignedLong, vrraw.SignedLong:
-			length = uint32(len(values) * 4)
+			if err := encodeElementHeader(w, elem.Tag, vr, uint32(len(val.value)*4)); err != nil {
+				return err
+			}
+			for _, v := range val.value {
+				if err := w.WriteUInt32(uint32(v)); err != nil {
+					return err
+				}
+			}
+			return nil
 		default:
-			if len(values) > 0 {
+			if len(val.value) > 0 {
 				return ErrorMismatchValueTypeAndVR
 			}
+			return encodeElementHeader(w, elem.Tag, vr, 0)
 		}
-		if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, length); err != nil {
-			return err
-		}
-		return writeInts(w, values, vr)
 
-	case Floats:
-		values := getFloats(elem.Value)
+	case *floatsValue:
 		var length uint32
 		if elem.ValueLength == tag.VLUndefinedLength {
 			length = tag.VLUndefinedLength
 		} else {
 			switch vr {
 			case vrraw.FloatingPointSingle:
-				length = uint32(len(values) * 4)
+				length = uint32(len(val.value) * 4)
 			case vrraw.FloatingPointDouble:
-				length = uint32(len(values) * 8)
+				length = uint32(len(val.value) * 8)
 			}
 		}
-		if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, length); err != nil {
+		if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 			return err
 		}
-		return writeFloatsSlice(w, values, vr)
+		return writeFloats(w, val.value, vr)
 
-	case PixelData:
-		image := getPixelDataInfoPtr(elem.Value)
+	case *pixelDataValue:
+		image := &val.PixelDataInfo
 		if elem.ValueLength == tag.VLUndefinedLength {
 			if err := validateEncapsulatedPixelData(image); err != nil {
 				return err
 			}
-			if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, tag.VLUndefinedLength); err != nil {
+			if err := encodeElementHeader(w, elem.Tag, vr, tag.VLUndefinedLength); err != nil {
 				return err
 			}
-			return writeEncapsulatedPixelData(w, hdrBuf, image)
+			return writeEncapsulatedPixelData(w, image)
 		}
-		length, err := validateAndComputeNativePixelDataLength(image)
+		length, needsPad, err := validateAndComputeNativePixelDataLength(image)
 		if err != nil {
 			return err
 		}
-		if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, length); err != nil {
+		if err := encodeElementHeader(w, elem.Tag, vr, length); err != nil {
 			return err
 		}
-		return writeNativePixelData(w, image)
+		return writeNativePixelData(w, image, needsPad)
 
-	case Sequences:
-		items := getSequences(elem.Value)
+	case *sequencesValue:
 		if vr == vrraw.Sequence || elem.ValueLength == tag.VLUndefinedLength {
-			if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, tag.VLUndefinedLength); err != nil {
+			if err := encodeElementHeader(w, elem.Tag, vr, tag.VLUndefinedLength); err != nil {
 				return err
 			}
-			return writeSequence(w, hdrBuf, elem.Tag, items, vr, tag.VLUndefinedLength, opts)
+			return writeSequence(w, elem.Tag, val.value, vr, tag.VLUndefinedLength, opts)
 		}
 		// Defined-length non-SQ sequence (e.g. UN with defined VL): buffer to compute exact length.
 		var valueData bytes.Buffer
 		bo, implicit := w.GetTransferSyntax()
 		subWriter := dicomio.NewWriter(&valueData, bo, implicit)
-		if err := writeSequence(subWriter, hdrBuf, elem.Tag, items, vr, elem.ValueLength, opts); err != nil {
+		if err := writeSequence(subWriter, elem.Tag, val.value, vr, elem.ValueLength, opts); err != nil {
 			return err
 		}
-		if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, uint32(valueData.Len())); err != nil {
+		if err := encodeElementHeader(w, elem.Tag, vr, uint32(valueData.Len())); err != nil {
 			return err
 		}
 		return w.WriteBytes(valueData.Bytes())
 
-	case SequenceItem:
-		elems := getSequenceItem(elem.Value)
+	case *SequenceItemValue:
 		if elem.ValueLength == tag.VLUndefinedLength {
-			if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, tag.VLUndefinedLength); err != nil {
+			if err := encodeElementHeader(w, elem.Tag, vr, tag.VLUndefinedLength); err != nil {
 				return err
 			}
-			return writeSequenceItem(w, hdrBuf, elem.Tag, elems, vr, tag.VLUndefinedLength, opts)
+			return writeSequenceItem(w, elem.Tag, val.elements, vr, tag.VLUndefinedLength, opts)
 		}
 		var valueData bytes.Buffer
 		bo, implicit := w.GetTransferSyntax()
 		subWriter := dicomio.NewWriter(&valueData, bo, implicit)
-		if err := writeSequenceItem(subWriter, hdrBuf, elem.Tag, elems, vr, elem.ValueLength, opts); err != nil {
+		if err := writeSequenceItem(subWriter, elem.Tag, val.elements, vr, elem.ValueLength, opts); err != nil {
 			return err
 		}
-		if err := encodeElementHeaderBuf(w, hdrBuf, elem.Tag, vr, uint32(valueData.Len())); err != nil {
+		if err := encodeElementHeader(w, elem.Tag, vr, uint32(valueData.Len())); err != nil {
 			return err
 		}
 		return w.WriteBytes(valueData.Bytes())
@@ -510,15 +469,17 @@ func writeElement(w *dicomio.Writer, hdrBuf *[12]byte, elem *Element, opts write
 	}
 }
 
-func writeMetaElem(w *dicomio.Writer, hdrBuf *[12]byte, t tag.Tag, ds *Dataset, tagsUsed *map[tag.Tag]bool, optSet writeOptSet) error {
+func writeMetaElem(w *dicomio.Writer, t tag.Tag, ds *Dataset, tagsUsed *map[tag.Tag]bool, optSet writeOptSet) error {
 	elem, err := ds.FindElementByTag(t)
 	if err != nil {
 		return err
 	}
-	if elem.Tag == tag.TransferSyntaxUID && getStrings(elem.Value)[0] == uid.DeflatedExplicitVRLittleEndian {
-		return errorDeflatedTransferSyntaxUnsupported
+	if elem.Tag == tag.TransferSyntaxUID {
+		if sv, ok := elem.Value.(*stringsValue); ok && len(sv.value) > 0 && sv.value[0] == uid.DeflatedExplicitVRLittleEndian {
+			return errorDeflatedTransferSyntaxUnsupported
+		}
 	}
-	err = writeElement(w, hdrBuf, elem, optSet)
+	err = writeElement(w, elem, optSet)
 	if err != nil {
 		return err
 	}
@@ -591,17 +552,39 @@ func verifyValueType(t tag.Tag, value Value, vr string) error {
 	return nil
 }
 
-func writeRawItem(w *dicomio.Writer, hdrBuf *[12]byte, data []byte) error {
-	length := uint32(len(data))
-	if err := encodeElementHeaderBuf(w, hdrBuf, tag.Item, "NA", length); err != nil {
+func errOddValueLength(t tag.Tag, vl uint32) error {
+	return fmt.Errorf("ERROR dicomio.writeTag: Value Length must be even, but for Tag=%v, ValueLength=%v",
+		tag.DebugString(t), vl)
+}
+
+func checkUint32VL(n uint64, what string) (uint32, error) {
+	if n >= uint64(tag.VLUndefinedLength) {
+		return 0, fmt.Errorf("%s length %d exceeds maximum uint32 VL", what, n)
+	}
+	return uint32(n), nil
+}
+
+func writeRawItem(w *dicomio.Writer, data []byte) error {
+	length, err := checkUint32VL(uint64(len(data)), "encapsulated item")
+	if err != nil {
+		return err
+	}
+	if err := encodeElementHeader(w, tag.Item, "NA", length); err != nil {
 		return err
 	}
 	return w.WriteBytes(data)
 }
 
-func writeBasicOffsetTable(w *dicomio.Writer, hdrBuf *[12]byte, offsets []uint32) error {
-	length := uint32(len(offsets) * 4)
-	if err := encodeElementHeaderBuf(w, hdrBuf, tag.Item, "NA", length); err != nil {
+func writeBasicOffsetTable(w *dicomio.Writer, offsets []uint32) error {
+	hi, botLen := bits.Mul64(uint64(len(offsets)), 4)
+	if hi != 0 {
+		return fmt.Errorf("basic offset table length exceeds maximum uint32 VL")
+	}
+	length, err := checkUint32VL(botLen, "basic offset table")
+	if err != nil {
+		return err
+	}
+	if err := encodeElementHeader(w, tag.Item, "NA", length); err != nil {
 		return err
 	}
 	for _, offset := range offsets {
@@ -613,14 +596,8 @@ func writeBasicOffsetTable(w *dicomio.Writer, hdrBuf *[12]byte, offsets []uint32
 }
 
 func encodeElementHeader(w *dicomio.Writer, t tag.Tag, vr string, vl uint32) error {
-	var buf [12]byte
-	return encodeElementHeaderBuf(w, &buf, t, vr, vl)
-}
-
-func encodeElementHeaderBuf(w *dicomio.Writer, buf *[12]byte, t tag.Tag, vr string, vl uint32) error {
 	if vl%2 != 0 && vl != tag.VLUndefinedLength {
-		return fmt.Errorf("ERROR dicomio.writeTag: Value Length must be even, but for Tag=%v, ValueLength=%v",
-			tag.DebugString(t), vl)
+		return errOddValueLength(t, vl)
 	}
 
 	// Rectify Undefined Length VL
@@ -639,50 +616,37 @@ func encodeElementHeaderBuf(w *dicomio.Writer, buf *[12]byte, t tag.Tag, vr stri
 			tag.DebugString(t), vr)
 	}
 
-	bo, implicit := w.GetTransferSyntax()
-	if t.Group == tag.GroupSeqItem {
-		implicit = true
-	}
-
-	if implicit {
-		bo.PutUint16(buf[0:2], t.Group)
-		bo.PutUint16(buf[2:4], t.Element)
-		bo.PutUint32(buf[4:8], vl)
-		return w.WriteBytes(buf[:8])
-	}
-
-	// Explicit VR
-	if len(vr) == 2 {
-		bo.PutUint16(buf[0:2], t.Group)
-		bo.PutUint16(buf[2:4], t.Element)
-		buf[4] = vr[0]
-		buf[5] = vr[1]
-		switch vr {
-		case "NA", vrraw.OtherByte, vrraw.OtherDouble, vrraw.OtherFloat,
-			vrraw.OtherLong, vrraw.OtherWord, vrraw.Sequence, vrraw.Unknown,
-			vrraw.UnlimitedCharacters, vrraw.UniversalResourceIdentifier,
-			vrraw.UnlimitedText:
-			buf[6] = 0
-			buf[7] = 0
-			bo.PutUint32(buf[8:12], vl)
-			return w.WriteBytes(buf[:12])
-		default:
-			bo.PutUint16(buf[6:8], uint16(vl))
-			return w.WriteBytes(buf[:8])
-		}
-	}
-
-	// Fallback when explicit VR has non-2 length (only reachable for VLUndefinedLength or delimiters).
 	if err := w.WriteUInt16(t.Group); err != nil {
 		return err
 	}
 	if err := w.WriteUInt16(t.Element); err != nil {
 		return err
 	}
+
+	_, implicit := w.GetTransferSyntax()
+	if t.Group == tag.GroupSeqItem {
+		implicit = true
+	}
+
+	if implicit {
+		return w.WriteUInt32(vl)
+	}
+
 	if err := w.WriteString(vr); err != nil {
 		return err
 	}
-	return w.WriteUInt16(uint16(vl))
+	switch vr {
+	case "NA", vrraw.OtherByte, vrraw.OtherDouble, vrraw.OtherFloat,
+		vrraw.OtherLong, vrraw.OtherWord, vrraw.Sequence, vrraw.Unknown,
+		vrraw.UnlimitedCharacters, vrraw.UniversalResourceIdentifier,
+		vrraw.UnlimitedText:
+		if err := w.WriteZeros(2); err != nil {
+			return err
+		}
+		return w.WriteUInt32(vl)
+	default:
+		return w.WriteUInt16(uint16(vl))
+	}
 }
 
 func stringsEncodedLen(values []string) int {
@@ -732,53 +696,17 @@ func writeStrings(w *dicomio.Writer, values []string, vr string) error {
 }
 
 func writeBytes(w *dicomio.Writer, values []byte, vr string) error {
-	var err error
 	switch vr {
 	case vrraw.OtherWord, vrraw.Unknown:
-		err = writeOtherWordString(w, values)
+		return writeOtherWordString(w, values)
 	case vrraw.OtherByte:
-		err = writeOtherByteString(w, values)
+		return writeOtherByteString(w, values)
 	default:
 		return ErrorMismatchValueTypeAndVR
 	}
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
-func writeInts(w *dicomio.Writer, values []int, vr string) error {
-	if len(values) == 0 {
-		return nil
-	}
-	switch vr {
-	// TODO(suyashkumar): consider additional validation of VR=AT elements.
-	case vrraw.UnsignedShort, vrraw.SignedShort, vrraw.AttributeTag:
-		for _, value := range values {
-			if err := w.WriteUInt16(uint16(value)); err != nil {
-				return err
-			}
-		}
-	case vrraw.UnsignedLong, vrraw.SignedLong:
-		for _, value := range values {
-			if err := w.WriteUInt32(uint32(value)); err != nil {
-				return err
-			}
-		}
-	default:
-		return ErrorMismatchValueTypeAndVR
-	}
-	return nil
-}
-
-func writeFloats(w *dicomio.Writer, v Value, vr string) error {
-	if v.ValueType() != Floats {
-		return ErrorUnexpectedValueType
-	}
-	return writeFloatsSlice(w, getFloats(v), vr)
-}
-
-func writeFloatsSlice(w *dicomio.Writer, floats []float64, vr string) error {
+func writeFloats(w *dicomio.Writer, floats []float64, vr string) error {
 	switch vr {
 	case vrraw.FloatingPointSingle:
 		for _, fl := range floats {
@@ -800,154 +728,205 @@ func writeFloatsSlice(w *dicomio.Writer, floats []float64, vr string) error {
 	return nil
 }
 
-func nativeFrameUint8(f frame.INativeFrame) ([]uint8, bool) {
-	if nf, ok := f.(*frame.NativeFrame[uint8]); ok {
-		return nf.RawData, true
+func nativeFrameSlice[T uint8 | uint16 | uint32](f frame.INativeFrame, frameIdx, expectedSamples int) ([]T, error) {
+	var rawSlice []T
+	var ok bool
+	if nf, isNF := f.(*frame.NativeFrame[T]); isNF {
+		rawSlice, ok = nf.RawData, true
+	} else {
+		rawSlice, ok = f.RawDataSlice().([]T)
 	}
-	s, ok := f.RawDataSlice().([]uint8)
-	return s, ok
-}
-
-func nativeFrameUint16(f frame.INativeFrame) ([]uint16, bool) {
-	if nf, ok := f.(*frame.NativeFrame[uint16]); ok {
-		return nf.RawData, true
+	if !ok {
+		return nil, fmt.Errorf("got frame with bitsAllocated=%d but can't assert RawDataSlice to %T", f.BitsPerSample(), rawSlice)
 	}
-	s, ok := f.RawDataSlice().([]uint16)
-	return s, ok
-}
-
-func nativeFrameUint32(f frame.INativeFrame) ([]uint32, bool) {
-	if nf, ok := f.(*frame.NativeFrame[uint32]); ok {
-		return nf.RawData, true
+	if len(rawSlice) < expectedSamples {
+		return nil, fmt.Errorf("native frame %d has %d samples, expected at least %d", frameIdx, len(rawSlice), expectedSamples)
 	}
-	s, ok := f.RawDataSlice().([]uint32)
-	return s, ok
+	return rawSlice[:expectedSamples], nil
 }
 
 func validateEncapsulatedPixelData(image *PixelDataInfo) error {
+	hi, botLen := bits.Mul64(uint64(len(image.Offsets)), 4)
+	if hi != 0 {
+		return fmt.Errorf("basic offset table length exceeds maximum uint32 VL")
+	}
+	if _, err := checkUint32VL(botLen, "basic offset table"); err != nil {
+		return err
+	}
 	for i, fr := range image.Frames {
 		if fr == nil {
 			return fmt.Errorf("encapsulated frame %d is nil", i)
 		}
-		if len(fr.EncapsulatedData.Data)%2 != 0 {
-			return fmt.Errorf("ERROR dicomio.writeTag: Value Length must be even, but for Tag=%v, ValueLength=%v",
-				tag.DebugString(tag.Item), uint32(len(fr.EncapsulatedData.Data)))
+		vl, err := checkUint32VL(uint64(len(fr.EncapsulatedData.Data)), "encapsulated frame")
+		if err != nil {
+			return err
+		}
+		if vl%2 != 0 {
+			return errOddValueLength(tag.Item, vl)
 		}
 	}
 	return nil
 }
 
-func validateAndComputeNativePixelDataLength(image *PixelDataInfo) (uint32, error) {
+func validateAndComputeNativePixelDataLength(image *PixelDataInfo) (uint32, bool, error) {
 	if image.IntentionallySkipped {
-		return 0, nil
+		return 0, false, nil
 	}
 	if image.IntentionallyUnprocessed {
-		if uint64(len(image.UnprocessedValueData)) >= uint64(tag.VLUndefinedLength) {
-			return 0, fmt.Errorf("unprocessed pixel data length %d exceeds maximum uint32 VL", len(image.UnprocessedValueData))
-		}
-		return uint32(len(image.UnprocessedValueData)), nil
+		vl, err := checkUint32VL(uint64(len(image.UnprocessedValueData)), "unprocessed pixel data")
+		return vl, false, err
 	}
-	numFrames := len(image.Frames)
-	if numFrames == 0 {
-		return 0, nil
+	if len(image.Frames) == 0 {
+		return 0, false, nil
 	}
 	if image.Frames[0] == nil || image.Frames[0].NativeData == nil {
-		return 0, fmt.Errorf("native frame 0 has nil NativeData")
+		return 0, false, fmt.Errorf("native frame 0 has nil NativeData")
 	}
 	rows := image.Frames[0].NativeData.Rows()
 	cols := image.Frames[0].NativeData.Cols()
 	if rows < 0 || cols < 0 {
-		return 0, fmt.Errorf("invalid frame dimensions: rows=%d cols=%d", rows, cols)
+		return 0, false, fmt.Errorf("invalid frame dimensions: rows=%d cols=%d", rows, cols)
 	}
-	numPixels64 := uint64(rows) * uint64(cols)
-	if numPixels64 > math.MaxInt {
-		return 0, fmt.Errorf("frame pixel count overflow: rows=%d cols=%d", rows, cols)
+	hi, numPixels := bits.Mul64(uint64(rows), uint64(cols))
+	if hi != 0 || numPixels > math.MaxInt {
+		return 0, false, fmt.Errorf("frame pixel count overflow: rows=%d cols=%d", rows, cols)
 	}
 
 	var rawBytes uint64
 	for frameIdx, fr := range image.Frames {
 		if fr == nil || fr.NativeData == nil {
-			return 0, fmt.Errorf("native frame %d has nil NativeData", frameIdx)
+			return 0, false, fmt.Errorf("native frame %d has nil NativeData", frameIdx)
 		}
 		currFrameData := fr.NativeData
 		spp := currFrameData.SamplesPerPixel()
 		if spp < 0 {
-			return 0, fmt.Errorf("native frame %d has invalid SamplesPerPixel: %d", frameIdx, spp)
+			return 0, false, fmt.Errorf("native frame %d has invalid SamplesPerPixel: %d", frameIdx, spp)
 		}
-		expectedSamples64 := numPixels64 * uint64(spp)
-		if expectedSamples64 > math.MaxInt {
-			return 0, fmt.Errorf("native frame %d sample count overflow", frameIdx)
+		hi, expectedSamples64 := bits.Mul64(numPixels, uint64(spp))
+		if hi != 0 || expectedSamples64 > math.MaxInt {
+			return 0, false, fmt.Errorf("native frame %d sample count overflow", frameIdx)
 		}
 		expectedSamples := int(expectedSamples64)
 
+		var bytesPerSample uint64
 		switch currFrameData.BitsPerSample() {
 		case 8:
-			rawSlice, ok := nativeFrameUint8(currFrameData)
-			if !ok {
-				return 0, fmt.Errorf("got frame with bitsAllocated=8 but can't assert RawDataSlice to []uint8")
-			}
-			if len(rawSlice) < expectedSamples {
-				return 0, fmt.Errorf("native frame %d has %d samples, expected at least %d", frameIdx, len(rawSlice), expectedSamples)
-			}
-			rawBytes += expectedSamples64
+			bytesPerSample = 1
 		case 16:
-			rawSlice, ok := nativeFrameUint16(currFrameData)
-			if !ok {
-				return 0, fmt.Errorf("got frame with bitsAllocated=16 but can't assert RawDataSlice to []uint16")
-			}
-			if len(rawSlice) < expectedSamples {
-				return 0, fmt.Errorf("native frame %d has %d samples, expected at least %d", frameIdx, len(rawSlice), expectedSamples)
-			}
-			rawBytes += expectedSamples64 * 2
+			bytesPerSample = 2
 		case 32:
-			rawSlice, ok := nativeFrameUint32(currFrameData)
-			if !ok {
-				return 0, fmt.Errorf("got frame with bitsAllocated=32 but can't assert RawDataSlice to []uint32")
-			}
-			if len(rawSlice) < expectedSamples {
-				return 0, fmt.Errorf("native frame %d has %d samples, expected at least %d", frameIdx, len(rawSlice), expectedSamples)
-			}
-			rawBytes += expectedSamples64 * 4
+			bytesPerSample = 4
 		default:
-			return 0, ErrorUnsupportedBitsPerSample
+			return 0, false, ErrorUnsupportedBitsPerSample
+		}
+
+		hi, frameBytes := bits.Mul64(expectedSamples64, bytesPerSample)
+		if hi != 0 {
+			return 0, false, fmt.Errorf("native frame %d byte length overflow", frameIdx)
+		}
+		var carry uint64
+		rawBytes, carry = bits.Add64(rawBytes, frameBytes, 0)
+		if carry != 0 {
+			return 0, false, fmt.Errorf("native pixel data byte length overflow")
+		}
+
+		var err error
+		switch bytesPerSample {
+		case 1:
+			_, err = nativeFrameSlice[uint8](currFrameData, frameIdx, expectedSamples)
+		case 2:
+			_, err = nativeFrameSlice[uint16](currFrameData, frameIdx, expectedSamples)
+		case 4:
+			_, err = nativeFrameSlice[uint32](currFrameData, frameIdx, expectedSamples)
+		}
+		if err != nil {
+			return 0, false, err
 		}
 	}
 
 	// If the byte length is not even, 1 padding byte will be appended.
 	// https://dicom.nema.org/medical/dicom/current/output/html/part05.html#sect_8.1.1
+	needsPad := rawBytes%2 != 0
 	totalBytes := rawBytes
-	if totalBytes%2 != 0 {
-		totalBytes++
+	if needsPad {
+		var carry uint64
+		totalBytes, carry = bits.Add64(totalBytes, 1, 0)
+		if carry != 0 {
+			return 0, false, fmt.Errorf("native pixel data byte length overflow")
+		}
 	}
-	if totalBytes >= uint64(tag.VLUndefinedLength) {
-		return 0, fmt.Errorf("native pixel data length %d exceeds maximum uint32 VL", totalBytes)
-	}
-	return uint32(totalBytes), nil
+	vl, err := checkUint32VL(totalBytes, "native pixel data")
+	return vl, needsPad, err
 }
 
-func writeEncapsulatedPixelData(w *dicomio.Writer, hdrBuf *[12]byte, image *PixelDataInfo) error {
-	if err := writeBasicOffsetTable(w, hdrBuf, image.Offsets); err != nil {
+func writeEncapsulatedPixelData(w *dicomio.Writer, image *PixelDataInfo) error {
+	if err := writeBasicOffsetTable(w, image.Offsets); err != nil {
 		return err
 	}
 	for _, fr := range image.Frames {
-		if err := writeRawItem(w, hdrBuf, fr.EncapsulatedData.Data); err != nil {
+		if err := writeRawItem(w, fr.EncapsulatedData.Data); err != nil {
 			return err
 		}
 	}
-	return encodeElementHeaderBuf(w, hdrBuf, tag.SequenceDelimitationItem, "", 0)
+	return encodeElementHeader(w, tag.SequenceDelimitationItem, "", 0)
 }
 
-func writeNativePixelData(w *dicomio.Writer, image *PixelDataInfo) error {
+func encodeUint16Chunk(bo binary.ByteOrder, dst []byte, src []uint16) {
+	switch bo {
+	case binary.LittleEndian:
+		for i, v := range src {
+			binary.LittleEndian.PutUint16(dst[i*2:], v)
+		}
+	case binary.BigEndian:
+		for i, v := range src {
+			binary.BigEndian.PutUint16(dst[i*2:], v)
+		}
+	default:
+		for i, v := range src {
+			bo.PutUint16(dst[i*2:], v)
+		}
+	}
+}
+
+func encodeUint32Chunk(bo binary.ByteOrder, dst []byte, src []uint32) {
+	switch bo {
+	case binary.LittleEndian:
+		for i, v := range src {
+			binary.LittleEndian.PutUint32(dst[i*4:], v)
+		}
+	case binary.BigEndian:
+		for i, v := range src {
+			binary.BigEndian.PutUint32(dst[i*4:], v)
+		}
+	default:
+		for i, v := range src {
+			bo.PutUint32(dst[i*4:], v)
+		}
+	}
+}
+
+func writeNativeChunked[T uint16 | uint32](w *dicomio.Writer, bo binary.ByteOrder, buf *[pixelChunkSize]byte, samples []T, elemSize int, encode func(binary.ByteOrder, []byte, []T)) error {
+	maxSamples := pixelChunkSize / elemSize
+	for off := 0; off < len(samples); off += maxSamples {
+		src := samples[off:min(off+maxSamples, len(samples))]
+		dst := buf[:len(src)*elemSize]
+		encode(bo, dst, src)
+		if err := w.WriteBytes(dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeNativePixelData(w *dicomio.Writer, image *PixelDataInfo, needsPad bool) error {
 	if image.IntentionallySkipped {
 		return nil
 	}
-	// For now, IntentionallyUnprocessed will only happen for Native
-	// PixelData.
+	// For now, IntentionallyUnprocessed will only happen for Native PixelData.
 	if image.IntentionallyUnprocessed {
 		return w.WriteBytes(image.UnprocessedValueData)
 	}
-	numFrames := len(image.Frames)
-	if numFrames == 0 {
+	if len(image.Frames) == 0 {
 		return nil
 	}
 	numPixels := image.Frames[0].NativeData.Rows() * image.Frames[0].NativeData.Cols()
@@ -960,106 +939,43 @@ func writeNativePixelData(w *dicomio.Writer, image *PixelDataInfo) error {
 		}
 	}()
 
-	var rawBytes uint64
-	for frameIdx := 0; frameIdx < numFrames; frameIdx++ {
-		currFrameData := image.Frames[frameIdx].NativeData
+	for frameIdx, fr := range image.Frames {
+		currFrameData := fr.NativeData
 		expectedSamples := numPixels * currFrameData.SamplesPerPixel()
+		if expectedSamples == 0 {
+			continue
+		}
 		switch currFrameData.BitsPerSample() {
 		case 8:
-			rawSlice, ok := nativeFrameUint8(currFrameData)
-			if !ok {
-				return fmt.Errorf("got frame with bitsAllocated=8 but can't assert RawDataSlice to []uint8")
+			rawSlice, err := nativeFrameSlice[uint8](currFrameData, frameIdx, expectedSamples)
+			if err != nil {
+				return err
 			}
-			if len(rawSlice) < expectedSamples {
-				return fmt.Errorf("native frame %d has %d samples, expected at least %d", frameIdx, len(rawSlice), expectedSamples)
+			if err := w.WriteBytes(rawSlice); err != nil {
+				return err
 			}
-			if expectedSamples > 0 {
-				if err := w.WriteBytes(rawSlice[:expectedSamples]); err != nil {
-					return err
-				}
-			}
-			rawBytes += uint64(expectedSamples)
-
 		case 16:
-			rawSlice, ok := nativeFrameUint16(currFrameData)
-			if !ok {
-				return fmt.Errorf("got frame with bitsAllocated=16 but can't assert RawDataSlice to []uint16")
+			rawSlice, err := nativeFrameSlice[uint16](currFrameData, frameIdx, expectedSamples)
+			if err != nil {
+				return err
 			}
-			if len(rawSlice) < expectedSamples {
-				return fmt.Errorf("native frame %d has %d samples, expected at least %d", frameIdx, len(rawSlice), expectedSamples)
+			if chunkPtr == nil {
+				chunkPtr = pixelChunkPool.Get().(*[pixelChunkSize]byte)
 			}
-			if expectedSamples > 0 {
-				if chunkPtr == nil {
-					chunkPtr = pixelChunkPool.Get().(*[pixelChunkSize]byte)
-				}
-				const maxSamples16 = pixelChunkSize / 2
-				for off := 0; off < expectedSamples; off += maxSamples16 {
-					end := off + maxSamples16
-					if end > expectedSamples {
-						end = expectedSamples
-					}
-					src := rawSlice[off:end]
-					dst := chunkPtr[:len(src)*2]
-					if bo == binary.LittleEndian {
-						for i, v := range src {
-							binary.LittleEndian.PutUint16(dst[i*2:], v)
-						}
-					} else if bo == binary.BigEndian {
-						for i, v := range src {
-							binary.BigEndian.PutUint16(dst[i*2:], v)
-						}
-					} else {
-						for i, v := range src {
-							bo.PutUint16(dst[i*2:], v)
-						}
-					}
-					if err := w.WriteBytes(dst); err != nil {
-						return err
-					}
-				}
+			if err := writeNativeChunked(w, bo, chunkPtr, rawSlice, 2, encodeUint16Chunk); err != nil {
+				return err
 			}
-			rawBytes += uint64(expectedSamples) * 2
-
 		case 32:
-			rawSlice, ok := nativeFrameUint32(currFrameData)
-			if !ok {
-				return fmt.Errorf("got frame with bitsAllocated=32 but can't assert RawDataSlice to []uint32")
+			rawSlice, err := nativeFrameSlice[uint32](currFrameData, frameIdx, expectedSamples)
+			if err != nil {
+				return err
 			}
-			if len(rawSlice) < expectedSamples {
-				return fmt.Errorf("native frame %d has %d samples, expected at least %d", frameIdx, len(rawSlice), expectedSamples)
+			if chunkPtr == nil {
+				chunkPtr = pixelChunkPool.Get().(*[pixelChunkSize]byte)
 			}
-			if expectedSamples > 0 {
-				if chunkPtr == nil {
-					chunkPtr = pixelChunkPool.Get().(*[pixelChunkSize]byte)
-				}
-				const maxSamples32 = pixelChunkSize / 4
-				for off := 0; off < expectedSamples; off += maxSamples32 {
-					end := off + maxSamples32
-					if end > expectedSamples {
-						end = expectedSamples
-					}
-					src := rawSlice[off:end]
-					dst := chunkPtr[:len(src)*4]
-					if bo == binary.LittleEndian {
-						for i, v := range src {
-							binary.LittleEndian.PutUint32(dst[i*4:], v)
-						}
-					} else if bo == binary.BigEndian {
-						for i, v := range src {
-							binary.BigEndian.PutUint32(dst[i*4:], v)
-						}
-					} else {
-						for i, v := range src {
-							bo.PutUint32(dst[i*4:], v)
-						}
-					}
-					if err := w.WriteBytes(dst); err != nil {
-						return err
-					}
-				}
+			if err := writeNativeChunked(w, bo, chunkPtr, rawSlice, 4, encodeUint32Chunk); err != nil {
+				return err
 			}
-			rawBytes += uint64(expectedSamples) * 4
-
 		default:
 			return ErrorUnsupportedBitsPerSample
 		}
@@ -1067,31 +983,29 @@ func writeNativePixelData(w *dicomio.Writer, image *PixelDataInfo) error {
 
 	// If the byte length is not even, append 1 padding byte to make it even.
 	// https://dicom.nema.org/medical/dicom/current/output/html/part05.html#sect_8.1.1
-	if rawBytes%2 != 0 {
-		if err := w.WriteByte(0); err != nil {
-			return err
-		}
+	if needsPad {
+		return w.WriteByte(0)
 	}
 	return nil
 }
 
 func writePixelData(w *dicomio.Writer, t tag.Tag, value Value, vr string, vl uint32) error {
-	image := getPixelDataInfoPtr(value)
+	image := &value.(*pixelDataValue).PixelDataInfo
 
 	if vl == tag.VLUndefinedLength {
 		if err := validateEncapsulatedPixelData(image); err != nil {
 			return err
 		}
-		var hdrBuf [12]byte
-		return writeEncapsulatedPixelData(w, &hdrBuf, image)
+		return writeEncapsulatedPixelData(w, image)
 	}
-	if _, err := validateAndComputeNativePixelDataLength(image); err != nil {
+	_, needsPad, err := validateAndComputeNativePixelDataLength(image)
+	if err != nil {
 		return err
 	}
-	return writeNativePixelData(w, image)
+	return writeNativePixelData(w, image, needsPad)
 }
 
-func writeSequence(w *dicomio.Writer, hdrBuf *[12]byte, t tag.Tag, values []*SequenceItemValue, vr string, vl uint32, opts writeOptSet) error {
+func writeSequence(w *dicomio.Writer, t tag.Tag, values []*SequenceItemValue, vr string, vl uint32, opts writeOptSet) error {
 	// We always write out sequences using the undefined length encoding.
 	// Note: we currently don't validate that the length of the sequence matches
 	// the VL if it's not undefined VL.
@@ -1100,30 +1014,30 @@ func writeSequence(w *dicomio.Writer, hdrBuf *[12]byte, t tag.Tag, values []*Seq
 
 	// Write out the items.
 	for _, seqItem := range values {
-		if err := writeSequenceItem(w, hdrBuf, t, seqItem.elements, vr, vl, opts); err != nil {
+		if err := writeSequenceItem(w, t, seqItem.elements, vr, vl, opts); err != nil {
 			return err
 		}
 	}
 
 	// Write Sequence Delimitation Item (group 0xfffe is always implicit VR).
-	return encodeElementHeaderBuf(w, hdrBuf, tag.SequenceDelimitationItem, "", 0)
+	return encodeElementHeader(w, tag.SequenceDelimitationItem, "", 0)
 }
 
-func writeSequenceItem(w *dicomio.Writer, hdrBuf *[12]byte, t tag.Tag, values []*Element, vr string, vl uint32, opts writeOptSet) error {
+func writeSequenceItem(w *dicomio.Writer, t tag.Tag, values []*Element, vr string, vl uint32, opts writeOptSet) error {
 	// Write out item header.
-	if err := encodeElementHeaderBuf(w, hdrBuf, tag.Item, "NA", tag.VLUndefinedLength); err != nil {
+	if err := encodeElementHeader(w, tag.Item, "NA", tag.VLUndefinedLength); err != nil {
 		return err
 	}
 
 	// Write out nested Dataset elements.
 	for _, elem := range values {
-		if err := writeElement(w, hdrBuf, elem, opts); err != nil {
+		if err := writeElement(w, elem, opts); err != nil {
 			return err
 		}
 	}
 
 	// Write ItemDelimitationItem.
-	return encodeElementHeaderBuf(w, hdrBuf, tag.ItemDelimitationItem, "", 0)
+	return encodeElementHeader(w, tag.ItemDelimitationItem, "", 0)
 }
 
 func writeOtherWordString(w *dicomio.Writer, data []byte) error {

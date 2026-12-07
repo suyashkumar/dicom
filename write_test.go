@@ -1299,8 +1299,9 @@ func TestWriteNativePixelData_EdgeCasesAndErrors(t *testing.T) {
 	}
 
 	if uint64(math.MaxInt) > math.MaxUint32 {
-		pow32 := int(uint64(1) << 32)
-		pow31 := int(uint64(1) << 31)
+		one := uint64(1)
+		pow32 := int(one << 32)
+		pow31 := int(one << 31)
 		errCases = append(errCases,
 			errCase{
 				name: "uint64_wraparound_rows_cols",

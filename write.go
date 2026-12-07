@@ -707,7 +707,7 @@ func stringsEncodedLen(values []string) (uint32, error) {
 }
 
 func writeStrings(w *dicomio.Writer, values []string, vr string) error {
-	totalLen := 0
+	var totalLen uint64
 	for i, substr := range values {
 		if i > 0 {
 			if err := w.WriteByte('\\'); err != nil {
@@ -718,7 +718,7 @@ func writeStrings(w *dicomio.Writer, values []string, vr string) error {
 		if err := w.WriteString(substr); err != nil {
 			return err
 		}
-		totalLen += len(substr)
+		totalLen += uint64(len(substr))
 	}
 	if totalLen%2 == 1 {
 		switch vr {

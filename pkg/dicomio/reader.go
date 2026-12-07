@@ -216,10 +216,7 @@ func (r *Reader) ReadString(n uint32) (string, error) {
 			s, decErr := r.cs.DecodeIdeographic(b)
 			_, _ = r.in.Discard(int(n))
 			r.bytesRead += int64(n)
-			if decErr != nil {
-				return "", decErr
-			}
-			return s, nil
+			return s, decErr
 		}
 	}
 

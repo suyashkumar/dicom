@@ -22,7 +22,7 @@ func TestParseSpecificCharacterSet_EmptyAndUTF8(t *testing.T) {
 	if cs.Alphabetic == nil || cs.Ideographic == nil || cs.Phonetic == nil {
 		t.Fatalf("expected non-nil UTF-8 decoders for ISO_IR 192, got %+v", cs)
 	}
-	if !cs.ideographicASCIITransparent {
+	if cs.transparentIdeographic != cs.Ideographic {
 		t.Fatal("expected ISO_IR 192 to be ASCII-transparent")
 	}
 
@@ -82,7 +82,7 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseSpecificCharacterSet(%q) error: %v", name, err)
 			}
-			if !cs.ideographicASCIITransparent {
+			if cs.transparentIdeographic != cs.Ideographic {
 				t.Errorf("expected %q to be ASCII-transparent", name)
 			}
 			out, err := cs.Ideographic.Bytes(ascii)
@@ -126,7 +126,7 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseSpecificCharacterSet(%q) error: %v", name, err)
 			}
-			if cs.ideographicASCIITransparent {
+			if cs.transparentIdeographic != nil {
 				t.Errorf("expected %q NOT to be ASCII-transparent", name)
 			}
 		})
@@ -136,6 +136,9 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 	csJP, err := ParseSpecificCharacterSet([]string{"ISO 2022 IR 87"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotEmpty, err := csJP.DecodeIdeographic(nil); err != nil || gotEmpty != "" {
+		t.Fatalf("ISO 2022 IR 87 DecodeIdeographic(nil) = (%q, %v), want (\"\", nil)", gotEmpty, err)
 	}
 	// ESC $ B ; 3 E D ESC ( B -> "山田" (all bytes < 0x80!).
 	jpBytes := []byte{0x1b, '$', 'B', ';', '3', 'E', 'D', 0x1b, '(', 'B'}
@@ -147,12 +150,20 @@ func TestParseSpecificCharacterSet_ASCIITransparencyAndDecoding(t *testing.T) {
 		t.Errorf("ISO 2022 IR 87 decoded %q, want %q", gotJP, "山田")
 	}
 
-	// Manually constructed CodingSystem literal (zero ideographicASCIITransparent)
+	// Manually constructed CodingSystem literal (zero transparentIdeographic)
 	// must safely invoke the decoder even on 7-bit inputs.
 	manualJP := CodingSystem{Ideographic: japanese.ISO2022JP.NewDecoder()}
 	gotManual, err := manualJP.DecodeIdeographic(jpBytes)
 	if err != nil || gotManual != "山田" {
 		t.Errorf("manual CodingSystem DecodeIdeographic = (%q, %v), want %q", gotManual, err, "山田")
+	}
+
+	// Mutating Ideographic after ParseSpecificCharacterSet must NOT bypass the new decoder.
+	mutated := cs100
+	mutated.Ideographic = japanese.ISO2022JP.NewDecoder()
+	gotMutated, err := mutated.DecodeIdeographic(jpBytes)
+	if err != nil || gotMutated != "山田" {
+		t.Errorf("mutated CodingSystem DecodeIdeographic = (%q, %v), want %q", gotMutated, err, "山田")
 	}
 }
 
@@ -161,7 +172,7 @@ func TestParseSpecificCharacterSet_MultiAndUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cs2.Alphabetic == nil || cs2.Ideographic == nil || cs2.Phonetic != cs2.Ideographic || !cs2.ideographicASCIITransparent {
+	if cs2.Alphabetic == nil || cs2.Ideographic == nil || cs2.Phonetic != cs2.Ideographic || cs2.transparentIdeographic != cs2.Ideographic {
 		t.Errorf("unexpected 2-entry CodingSystem: %+v", cs2)
 	}
 
@@ -172,7 +183,7 @@ func TestParseSpecificCharacterSet_MultiAndUnknown(t *testing.T) {
 	if cs3.Alphabetic == nil || cs3.Ideographic == nil || cs3.Phonetic == nil || cs3.Ideographic == cs3.Phonetic {
 		t.Errorf("unexpected 3-entry CodingSystem: %+v", cs3)
 	}
-	if cs3.ideographicASCIITransparent {
+	if cs3.transparentIdeographic != nil {
 		t.Errorf("expected non-transparent Ideographic for ISO 2022 IR 87")
 	}
 

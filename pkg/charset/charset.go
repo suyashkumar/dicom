@@ -25,11 +25,12 @@ type CodingSystem struct {
 	Ideographic *encoding.Decoder
 	Phonetic    *encoding.Decoder
 
-	// ideographicASCIITransparent records whether Ideographic was constructed
-	// by ParseSpecificCharacterSet from an encoding that maps all 7-bit ASCII
-	// bytes (< 0x80) identically to UTF-8. Zero value (false) is safe for
-	// manually constructed CodingSystem values.
-	ideographicASCIITransparent bool
+	// transparentIdeographic records the Ideographic decoder pointer when
+	// ParseSpecificCharacterSet constructed it from an ASCII-transparent
+	// encoding. Comparing against Ideographic ensures mutating Ideographic
+	// after ParseSpecificCharacterSet cannot silently bypass the new decoder.
+	// Zero value (nil) is safe for manually constructed CodingSystem values.
+	transparentIdeographic *encoding.Decoder
 }
 
 // CodingSystemType defines the where the coding system is going to be
@@ -55,7 +56,7 @@ type dicomEncoding struct {
 // dicomEncodings maps DICOM Specific Character Set names directly to their
 // pre-resolved encoding.Encoding and whether all 7-bit ASCII bytes (< 0x80)
 // decode identically to UTF-8 without transformation. Escape-based encodings
-// (ISO-2022-JP) and Shift_JIS are marked false.
+// (ISO-2022-JP), Shift_JIS, and EUC-KR are marked false.
 var dicomEncodings = map[string]dicomEncoding{
 	"":                {charmap.Windows1252, true},
 	"ISO_IR 6":        {charmap.Windows1252, true},
@@ -104,7 +105,7 @@ func isASCII(data []byte) bool {
 // UTF-8 when Ideographic is nil). For ASCII-transparent encodings returned by
 // ParseSpecificCharacterSet, pure 7-bit ASCII inputs bypass the decoder.
 func (c CodingSystem) DecodeIdeographic(b []byte) (string, error) {
-	if c.Ideographic == nil || (c.ideographicASCIITransparent && isASCII(b)) {
+	if len(b) == 0 || c.Ideographic == nil || (c.Ideographic == c.transparentIdeographic && isASCII(b)) {
 		return string(b), nil
 	}
 	decoded, err := c.Ideographic.Bytes(b)
@@ -132,29 +133,35 @@ func ParseSpecificCharacterSet(encodingNames []string) (CodingSystem, error) {
 			transparent[i] = spec.asciiTransparent
 		}
 	}
+	var cs CodingSystem
+	var transparentIdx int
 	switch len(encodingNames) {
 	case 0:
-		return CodingSystem{}, nil
+		return cs, nil
 	case 1:
-		return CodingSystem{
-			Alphabetic:                  decoders[0],
-			Ideographic:                 decoders[0],
-			Phonetic:                    decoders[0],
-			ideographicASCIITransparent: transparent[0],
-		}, nil
+		cs = CodingSystem{
+			Alphabetic:  decoders[0],
+			Ideographic: decoders[0],
+			Phonetic:    decoders[0],
+		}
+		transparentIdx = 0
 	case 2:
-		return CodingSystem{
-			Alphabetic:                  decoders[0],
-			Ideographic:                 decoders[1],
-			Phonetic:                    decoders[1],
-			ideographicASCIITransparent: transparent[1],
-		}, nil
+		cs = CodingSystem{
+			Alphabetic:  decoders[0],
+			Ideographic: decoders[1],
+			Phonetic:    decoders[1],
+		}
+		transparentIdx = 1
 	default:
-		return CodingSystem{
-			Alphabetic:                  decoders[0],
-			Ideographic:                 decoders[1],
-			Phonetic:                    decoders[2],
-			ideographicASCIITransparent: transparent[1],
-		}, nil
+		cs = CodingSystem{
+			Alphabetic:  decoders[0],
+			Ideographic: decoders[1],
+			Phonetic:    decoders[2],
+		}
+		transparentIdx = 1
 	}
+	if transparent[transparentIdx] {
+		cs.transparentIdeographic = cs.Ideographic
+	}
+	return cs, nil
 }

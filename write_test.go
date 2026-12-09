@@ -74,6 +74,19 @@ func TestWrite(t *testing.T) {
 			wantError: nil,
 		},
 		{
+			name: "OV elements in explicit VR",
+			dataset: Dataset{Elements: []*Element{
+				mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.77.1.6"}),
+				mustNewElement(tag.MediaStorageSOPInstanceUID, []string{"1.2.3.4.5.6.7"}),
+				mustNewElement(tag.TransferSyntaxUID, []string{uid.ExplicitVRLittleEndian}),
+				mustNewElement(tag.Rows, []int{128}),
+				// Whole-slide images carry an Extended Offset Table and its lengths, both OV.
+				mustNewElement(tag.ExtendedOffsetTable, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0}),
+				mustNewElement(tag.ExtendedOffsetTableLengths, []byte{0x08, 0, 0, 0, 0, 0, 0, 0, 0x08, 0, 0, 0, 0, 0, 0, 0}),
+			}},
+			wantError: nil,
+		},
+		{
 			name: "sequence (2 Items with 2 values each)",
 			dataset: Dataset{Elements: []*Element{
 				mustNewElement(tag.MediaStorageSOPClassUID, []string{"1.2.840.10008.5.1.4.1.1.1.2"}),

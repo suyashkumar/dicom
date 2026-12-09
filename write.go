@@ -375,7 +375,7 @@ func verifyValueType(t tag.Tag, value Value, vr string) error {
 		ok = valueType == Sequences
 	case "NA":
 		ok = valueType == SequenceItem
-	case vrraw.OtherWord, vrraw.OtherByte:
+	case vrraw.OtherWord, vrraw.OtherByte, vrraw.OtherVeryLong, vrraw.SignedVeryLong, vrraw.UnsignedVeryLong:
 		if t == tag.PixelData {
 			ok = valueType == PixelData
 		} else {
@@ -436,7 +436,8 @@ func writeVRVL(w *dicomio.Writer, t tag.Tag, vr string, vl uint32) error {
 		case "NA", vrraw.OtherByte, vrraw.OtherDouble, vrraw.OtherFloat,
 			vrraw.OtherLong, vrraw.OtherWord, vrraw.Sequence, vrraw.Unknown,
 			vrraw.UnlimitedCharacters, vrraw.UniversalResourceIdentifier,
-			vrraw.UnlimitedText:
+			vrraw.UnlimitedText, vrraw.OtherVeryLong, vrraw.SignedVeryLong,
+			vrraw.UnsignedVeryLong:
 			if err := w.WriteZeros(2); err != nil {
 				return err
 			}
@@ -554,7 +555,7 @@ func writeBytes(w *dicomio.Writer, values []byte, vr string) error {
 	switch vr {
 	case vrraw.OtherWord, vrraw.Unknown:
 		err = writeOtherWordString(w, values)
-	case vrraw.OtherByte:
+	case vrraw.OtherByte, vrraw.OtherVeryLong, vrraw.SignedVeryLong, vrraw.UnsignedVeryLong:
 		err = writeOtherByteString(w, values)
 	default:
 		return ErrorMismatchValueTypeAndVR

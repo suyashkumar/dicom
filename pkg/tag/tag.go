@@ -148,7 +148,7 @@ func GetVRKind(tag Tag, vr string) VRKind {
 		return VRDate
 	case "AT":
 		return VRTagList
-	case "OW", "OB":
+	case "OW", "OB", "OV", "SV", "UV":
 		return VRBytes
 	case "LT", "UT":
 		return VRString

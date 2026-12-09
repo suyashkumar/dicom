@@ -91,7 +91,8 @@ func (r *reader) readVL(isImplicit bool, t tag.Tag, vr string) (uint32, error) {
 	case "NA", vrraw.OtherByte, vrraw.OtherDouble, vrraw.OtherFloat,
 		vrraw.OtherLong, vrraw.OtherWord, vrraw.Sequence, vrraw.Unknown,
 		vrraw.UnlimitedCharacters, vrraw.UniversalResourceIdentifier,
-		vrraw.UnlimitedText:
+		vrraw.UnlimitedText, vrraw.OtherVeryLong, vrraw.SignedVeryLong,
+		vrraw.UnsignedVeryLong:
 		_ = r.rawReader.Skip(2) // ignore two reserved bytes (0000H)
 		vl, err := r.rawReader.ReadUInt32()
 		if err != nil {
@@ -679,7 +680,7 @@ func (r *reader) readBytes(t tag.Tag, vr string, vl uint32) (Value, error) {
 	}
 
 	// TODO: add special handling of PixelData
-	if vr == vrraw.OtherByte || vr == vrraw.Unknown {
+	if vr == vrraw.OtherByte || vr == vrraw.Unknown || isVeryLong(vr) {
 		data := make([]byte, vl)
 		_, err := io.ReadFull(r.rawReader, data)
 		return &bytesValue{value: data}, err
@@ -918,4 +919,9 @@ func (r *reader) readRawItem(shouldSkip bool) ([]byte, bool, error) {
 // moreToRead returns true if there is more to read from the underlying dicom.
 func (r *reader) moreToRead() bool {
 	return !r.rawReader.IsLimitExhausted()
+}
+
+// isVeryLong reports whether vr holds 64-bit values (OV, SV, UV). They are read and written as raw bytes.
+func isVeryLong(vr string) bool {
+	return vr == vrraw.OtherVeryLong || vr == vrraw.SignedVeryLong || vr == vrraw.UnsignedVeryLong
 }

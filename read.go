@@ -621,6 +621,13 @@ func (r *reader) readSequence(t tag.Tag, vr string, vl uint32, d *Dataset) (Valu
 				return nil, fmt.Errorf("readSequence: error reading subitem in a sequence: %w", err)
 			}
 
+			if subElement.Tag != tag.Item || subElement.Value.ValueType() != SequenceItem {
+				// This is an error, should be an Item!
+				// TODO: use error var
+				log.Println("Tag is ", subElement.Tag)
+				return nil, fmt.Errorf("readSequence: error, non item element found in sequence. got: %v", subElement)
+			}
+
 			// Append the Item element's dataset of elements to this Sequence's sequencesValue.
 			sequences.value = append(sequences.value, subElement.Value.(*SequenceItemValue))
 		}

@@ -278,6 +278,30 @@ func TestReadUndefinedLengthByteValue(t *testing.T) {
 	}
 }
 
+func TestReadSequence_ExplicitLengthNonItem(t *testing.T) {
+	// Explicit VR little endian SQ element with a defined length whose single
+	// content element is not an Item (FFFE,E000). Previously the reader
+	// asserted the value was a *SequenceItemValue and panicked instead of
+	// returning an error.
+	data := bytes.Buffer{}
+	// (0008,1115) VR=SQ, 2 reserved bytes, 4-byte value length.
+	data.Write([]byte{0x08, 0x00, 0x15, 0x11, 'S', 'Q', 0x00, 0x00})
+	if err := binary.Write(&data, binary.LittleEndian, uint32(10)); err != nil {
+		t.Fatalf("TestReadSequence_ExplicitLengthNonItem: Unable to setup test buffer: %v", err)
+	}
+	// Non-item element inside the sequence: (0008,0005) VR=LO, VL=2, value "A ".
+	data.Write([]byte{0x08, 0x00, 0x05, 0x00, 'L', 'O', 0x02, 0x00, 'A', ' '})
+
+	r := &reader{
+		rawReader: dicomio.NewReader(bufio.NewReader(&data), binary.LittleEndian, int64(data.Len())),
+	}
+	r.rawReader.SetTransferSyntax(binary.LittleEndian, false)
+
+	if _, err := r.readElement(&Dataset{}, nil); err == nil {
+		t.Fatalf("readElement: expected error for non-item element in defined-length sequence, got nil")
+	}
+}
+
 func TestReadNativeFrames(t *testing.T) {
 	cases := []struct {
 		Name              string

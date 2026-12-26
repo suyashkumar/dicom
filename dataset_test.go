@@ -298,3 +298,36 @@ func ExampleDataset_String() {
 	// ]
 
 }
+
+func TestDataset_Equals(t *testing.T) {
+	rows := func(n int) *Element {
+		return &Element{Tag: tag.Rows, ValueRepresentation: tag.VRInt32List, Value: &intsValue{value: []int{n}}}
+	}
+	columns := &Element{Tag: tag.Columns, ValueRepresentation: tag.VRInt32List, Value: &intsValue{value: []int{200}}}
+	short := &Dataset{Elements: []*Element{rows(100)}}
+	long := &Dataset{Elements: []*Element{rows(100), columns}}
+
+	for _, tc := range []struct {
+		name string
+		a, b *Dataset
+		want bool
+	}{
+		{"both nil", nil, nil, true},
+		{"nil and empty", nil, &Dataset{}, false},
+		{"empty lists", &Dataset{}, &Dataset{Elements: []*Element{}}, true},
+		{"equal values", short, &Dataset{Elements: []*Element{rows(100)}}, true},
+		{"different values", short, &Dataset{Elements: []*Element{rows(101)}}, false},
+		{"different order", long, &Dataset{Elements: []*Element{columns, rows(100)}}, false},
+		{"shared prefix", short, long, false},
+		{"empty and nonempty", &Dataset{}, short, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.a.Equals(tc.b); got != tc.want {
+				t.Errorf("a.Equals(b) = %v, want %v", got, tc.want)
+			}
+			if got := tc.b.Equals(tc.a); got != tc.want {
+				t.Errorf("b.Equals(a) = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

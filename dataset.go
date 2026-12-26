@@ -196,6 +196,9 @@ func (d *Dataset) Equals(target *Dataset) bool {
 	if target == nil || d == nil {
 		return d == target
 	}
+	if len(d.Elements) != len(target.Elements) {
+		return false
+	}
 	for idx, e := range d.Elements {
 		if !e.Equals(target.Elements[idx]) {
 			return false

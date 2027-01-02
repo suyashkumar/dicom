@@ -16,7 +16,7 @@ var ErrorUnexpectedDataType = errors.New("the type of the data was unexpected or
 
 // Element represents a standard DICOM data element (see the DICOM standard:
 // https://dicom.nema.org/medical/dicom/current/output/html/part05.html#sect_7.1 ).
-// This Element can be serialized to JSON out of the box and pretty printed as a string via the String() method.
+// This Element serializes to a DICOM JSON attribute object per PS3.18 Annex F (with VR and Value or InlineBinary) or marshals inside a Dataset to the full tag-keyed DICOM JSON Model. String() provides a readable text summary.
 type Element struct {
 	Tag                    tag.Tag    `json:"tag"`
 	ValueRepresentation    tag.VRKind `json:"VR"`

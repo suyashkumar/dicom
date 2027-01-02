@@ -17,8 +17,10 @@ var ErrorElementNotFound = errors.New("element not found")
 // Dataset represents a DICOM dataset, see
 // https://dicom.nema.org/medical/dicom/current/output/html/part05.html#chapter_7.
 //
-// This Dataset representation is JSON serializable out of the box
-// (implements json.Marshaler) and will also pretty print as a string nicely (see String example).
+// This Dataset JSON serializes to the DICOM PS3.18 Annex F DICOM JSON Model
+// (implements json.Marshaler, mapping uppercase 8-character hex tags to vr and Value or InlineBinary)
+// and will also pretty print as a string nicely (see String example).
+// Note: default json.Marshal of Dataset follows the DICOM standard JSON model, not the Go struct layout.
 // This Dataset includes several helper methods to find Elements within this dataset or iterate over every Element
 // within this Dataset (including Elements nested within Sequences).
 type Dataset struct {

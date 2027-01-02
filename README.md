@@ -33,10 +33,21 @@ dataset, _ := dicom.ParseFile("testdata/1.dcm", nil) // See also: dicom.Parse wh
 // Dataset will nicely print the DICOM dataset data out of the box.
 fmt.Println(dataset)
 
-// Dataset is also JSON serializable out of the box.
+// Dataset also serializes out of the box to the DICOM PS3.18 Annex F JSON Model:
+// object keys are 8-character uppercase hex tags (e.g. "00100010"), each mapping to
+// {"vr": ..., "Value": [...]} (or {"vr": ..., "InlineBinary": "..."} for binary values).
 j, _ := json.Marshal(dataset)
-fmt.Println(j)
+fmt.Println(string(j))
 ```
+
+For example, a dataset containing Patient Name (`0010,0010`, VR `PN`) and Rows (`0028,0010`, VR `US`) serializes as:
+
+```json
+{"00100010":{"vr":"PN","Value":[{"Alphabetic":"Doe^John"}]},"00280010":{"vr":"US","Value":[512]}}
+```
+
+`marshalJSON` is implemented on **value receivers** (`Dataset` and `Element`), so `json.Marshal(dataset)` works both on the `Dataset` value returned directly by `dicom.Parse`/`dicom.ParseFile` and on a `*Dataset` pointer (while nil `*Dataset` / `*Element` pointers encode as JSON `null`). This matches the DICOM JSON Model (media type `application/dicom+json`) consumed by pydicom (`Dataset.from_json`), DCMTK `json2dcm`, and DICOMweb QIDO-RS/WADO-RS clients. Empty elements emit `{"vr":"..."}`, `SQ` values contain sequence item objects, `PN` values contain encoder objects with non-empty `Alphabetic`, `Ideographic` and `Phonetic` groups, and PixelData is inlined as base64. PixelData that was intentionally skipped (`dicom.SkipPixelData()`) is emitted as `{"vr":"..."}` without value. Undefined-length `UN` elements parsed as item sequences (PS3.5 section 6.2.2) are represented as `vr: "SQ"` according to their contained sequence items. This is an intentional format change from the former Go-struct debug dump; pretty string output via `fmt.Println(dataset)` is unchanged.
+
 More details about the package (and additional examples and APIs) can be found in the [godoc](https://godoc.org/github.com/suyashkumar/dicom).
 
 ## CLI Tool
